@@ -26,3 +26,7 @@ Don't edit `.github/` or `CODEOWNERS`: they come from the VIper template.
 ## License
 
 GPL-3.0-or-later. See `LICENSE`.
+
+## Credits
+
+- **RodWarrior** (`@rodwarrior`, [Discord](https://discord.com/users/211567546820722691)) — refinement feedback & playtesting
