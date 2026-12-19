@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.2.9-beta.1
+
+- **Fixed: most pickups showed as Unidentified** (on every runtime, VODKA included). Most pickups
+  lying in the world are the game's generic weapon pickups (hammers, bats, shovels, golf clubs,
+  fishing rods, pool cues, machetes, balls and discs to throw), which name no item in their pickup
+  data. The game gives the weapon the object itself holds, and the mod now reads that weapon the
+  same way, so these pickups get their real name and go to Weapons & Ammo.
+- Fix: carried food, drinks, medicine and drugs ("Lavazas 6-Pack", "Adrenaline", "Zombix") went
+  to Junk & Props; they are Consumables now.
+- Pickups whose data really names no item still go to Unidentified and are logged once each.
+- The log's version tag now matches the mod's version.
+
 ## v0.2.8
 
 - **Fixed: double presses in mod menus.** With several mods installed, one tap of an arrow key,

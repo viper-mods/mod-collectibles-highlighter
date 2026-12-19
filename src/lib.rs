@@ -41,7 +41,7 @@ use viper_rt::sys;
 #[cfg(not(test))]
 viper::register!(register);
 
-const MOD_VERSION: &str = "0.2.7";
+const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const PAGE_MAIN: u32 = 0;
 const PAGE_ITEM: u32 = 1;
@@ -86,9 +86,24 @@ const PICKUP_COMP_TYPE: usize = 0x14;
 /// Item records: the 64-bit model hash of the item's world object (a weapon's: the same hash the
 /// placed weapon has).
 const ITEMDEF_REC_MODEL: usize = 0x20;
+/// The object ECS component that holds a placed weapon's `CWeapon` (game `ObjectEcs_GetComp29`).
+const OBJ_COMP_WEAPON: usize = 29;
+/// `CWeapon*` in that component (game `Object_GetCWeapon`: `*(comp + 0x1F08)`).
+const OBJ_COMP_WEAPON_CWEAPON: usize = 0x1F08;
+/// The weapon (item) hash in a `CWeapon` (what the game's pickup reward reads, `Reward_GetWeaponHash`).
+const CWEAPON_HASH: usize = 0x10;
+/// In `PICKUP_COMPONENT` (verified bytes): `imul ecx, [rip+d32]` (the object archetype's component
+/// count), `mov rax, [rip+d32]` (the per-object component rows) and `mov rcx, [rip+d32]` (the
+/// component pools, 16 bytes per component: base, stride), as (offset, opcode bytes).
+const ECS_COUNT_INSN: (usize, [u8; 3]) = (0x14, [0x0f, 0xaf, 0x0d]);
+const ECS_ROWS_INSN: (usize, [u8; 3]) = (0x1b, [0x48, 0x8b, 0x05]);
+const ECS_POOLS_INSN: (usize, [u8; 3]) = (0x34, [0x48, 0x8b, 0x0d]);
 /// The item type ammo shares ("Pistol Ammo", "Molotov" refills, a gas can's fuel, which has no
 /// name). Read from the game's item records, 2026-12-11.
 const ITEM_KIND_AMMO: u32 = 0x125B_4637;
+/// The item type the game's carried consumables share (food, drinks, medicine, drugs: "Lavazas
+/// 6-Pack", "Adrenaline", "Zombix"). Read from the game's item records, 2026-12-19.
+const ITEM_KIND_CARRIED_CONSUMABLE: u32 = 0x7C50_3D13;
 /// The most Unidentified pickups logged per session (each once).
 const MAX_UNIDENTIFIED_LOGGED: usize = 256;
 
@@ -231,6 +246,7 @@ fn classify_item(
         return Category::Collectibles;
     }
     if consumable_kind.is_some_and(|k| k == kind)
+        || kind == ITEM_KIND_CARRIED_CONSUMABLE
         || has(&["beer", "soda", "drink", "coffee", "food", "burger", "water", "snack", "armor", "armour", "health", "medkit", "med kit", "bandage", "pill", "energy", "juice", "candy", "chips", "sandwich", "taco", "pizza", "donut", "liquor", "whiskey", "rum", "wine", "cola", "bottle", "can of", " bar"])
     {
         return Category::Consumables;
@@ -315,6 +331,9 @@ struct State {
     logged_offsets: bool,
     /// World model hash -> item hash, from the game's item records (built on first use).
     model_items: Option<BTreeMap<u64, (u32, bool)>>,
+    /// The object ECS tables read from `PICKUP_COMPONENT`'s operands: (count global, rows global,
+    /// pools global), `None` until read, `Some(None)` when the code doesn't match.
+    ecs: Option<Option<(usize, usize, usize)>>,
     /// Unidentified pickups already logged: (model, position in 1 m).
     logged_unidentified: Vec<(u64, [i32; 3])>,
     /// `collectibles_highlighter.debug = true` in the mod's store: log every classification.
@@ -363,6 +382,7 @@ impl State {
             pickup_comp_checked: false,
             logged_offsets: false,
             model_items: None,
+            ecs: None,
             logged_unidentified: Vec::new(),
             debug: false,
             shown_sig: 0,
@@ -495,6 +515,75 @@ impl State {
         (hits, kind)
     }
 
+
+    /// The globals `PICKUP_COMPONENT` reads its component from (the same tables hold every object
+    /// component), from the rip-relative operands of its verified code.
+    fn ecs_tables(&mut self) -> Option<(usize, usize, usize)> {
+        if self.ecs.is_none() {
+            let f = self.pickup_comp_fn();
+            let read = |(off, op): (usize, [u8; 3])| -> Option<usize> {
+                let a = f + off;
+                // SAFETY: inside the verified function's code (checked readable when verified; the
+                // function is 0x4B bytes long).
+                let ok = f != 0 && unsafe { (0..3).all(|i| engine::rd::<u8>(a + i) == op[i]) };
+                if !ok {
+                    return None;
+                }
+                let d = unsafe { engine::rd::<i32>(a + 3) };
+                Some((a + 7).wrapping_add(d as isize as usize))
+            };
+            let t = match (read(ECS_COUNT_INSN), read(ECS_ROWS_INSN), read(ECS_POOLS_INSN)) {
+                (Some(c), Some(r), Some(p)) => Some((c, r, p)),
+                _ => None,
+            };
+            if t.is_none() {
+                viper::log!("collectibles-highlighter v{MOD_VERSION}: object component tables not found; placed weapons are found by model only");
+            }
+            self.ecs = Some(t);
+        }
+        self.ecs.flatten()
+    }
+
+    /// The weapon a "generic weapon" pickup gives: the `CWeapon` of its object, as the game's own
+    /// pickup reward reads it (`Reward_GetWeaponHash`). 0 if the object holds no weapon.
+    fn object_weapon(&mut self, obj_addr: usize) -> u32 {
+        let Some((count_g, rows_g, pools_g)) = self.ecs_tables() else {
+            return 0;
+        };
+        let readable = |a: usize, n: usize| engine::plausible(a & !7) && sys::query(a).is_some_and(|r| r.readable() && a + n <= r.base + r.size);
+        // SAFETY: game globals and records, each checked readable before it is read.
+        unsafe {
+            let id = engine::entity_id(obj_addr);
+            if id & 0x3E_0000 != 0x8_0000 {
+                return 0;
+            }
+            let count = engine::rd::<u32>(count_g) as usize;
+            let rows = engine::rd::<usize>(rows_g);
+            let pools = engine::rd::<usize>(pools_g);
+            if count == 0 || count > 512 || !readable(pools, 16 * (OBJ_COMP_WEAPON + 1)) {
+                return 0;
+            }
+            let row = rows + 2 * (count * (id & 0x1_FFFF) as usize + OBJ_COMP_WEAPON);
+            if !readable(row, 2) {
+                return 0;
+            }
+            let slot = engine::rd::<u16>(row);
+            let base = engine::rd::<usize>(pools + 16 * OBJ_COMP_WEAPON);
+            let stride = engine::rd::<usize>(pools + 16 * OBJ_COMP_WEAPON + 8);
+            if slot == 0xFFFF || base == 0 {
+                return 0;
+            }
+            let comp = base + stride * slot as usize;
+            if !readable(comp + OBJ_COMP_WEAPON_CWEAPON, 8) {
+                return 0;
+            }
+            let weapon = engine::rd::<usize>(comp + OBJ_COMP_WEAPON_CWEAPON);
+            if weapon == 0 || !readable(weapon + CWEAPON_HASH, 4) {
+                return 0;
+            }
+            engine::rd::<u32>(weapon + CWEAPON_HASH)
+        }
+    }
     /// The item whose world model is `model`: placed weapons name no item in their pickup
     /// component, but the item records give each weapon's model.
     fn model_item(&mut self, model: u64) -> Option<u32> {
@@ -523,7 +612,13 @@ impl State {
         }
         // The item the pickup's model is the world object of: a weapon placed in the world.
         let by_model = self.model_item(model_hash).and_then(|h| g.item_info(Item::from_hash(h)));
+        // The weapon the object itself holds: what a generic weapon pickup gives.
+        let by_object = match self.object_weapon(obj_addr) {
+            0 => None,
+            h => g.item_info(Item::from_hash(h)),
+        };
         let chosen = match (pick.map(|i| &infos[i].1), by_model.as_ref()) {
+            _ if by_object.as_ref().is_some_and(|w| w.is_weapon) => by_object.as_ref(),
             (_, Some(m)) if m.is_weapon => Some(m),
             (Some(i), _) => Some(i),
             (None, m) => m,
@@ -1613,6 +1708,7 @@ mod tests {
         assert_eq!(classify_item(6, false, 0x1111_1111, cons, "Something"), Category::Consumables);
         assert_eq!(classify_item(7, false, 0x2222, cons, "Beer"), Category::Consumables);
         assert_eq!(classify_item(8, false, 0x2222, cons, "Basketball"), Category::Junk);
+        assert_eq!(classify_item(13, false, ITEM_KIND_CARRIED_CONSUMABLE, cons, "Zombix"), Category::Consumables);
     }
 
     #[test]
