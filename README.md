@@ -1,6 +1,6 @@
-# Collectibles Highlighter
+# Collectibles Highlighter / Item ESP
 
-Scans nearby pickups, collectibles, and loot objects within a configurable radius and classifies them by the game's item data (weapons, collectibles, consumables, magazines & books, valuables, junk), and highlights each category with its own color of 3D world markers, minimap blips, and an in-game locator menu.
+Automatically scans nearby pickups, collectibles, drugs, jewelry, weapons, and loot within a configurable radius and classifies them by the game's item data (weapons, collectibles, consumables & drugs, magazines & books, cash & jewelry, junk). Highlights each category with universal 3D world-space hover text ESP (item name + distance floating directly above each item on every runtime), optional minimap blips, 3D diamond beacons, and an in-game locator menu (`F10`). The 3D Hover Text overlay movie is built from `movie/` (see `movie/build.sh`).
 
 A [VIper](https://github.com/viper-community/viper) mod for GTA VI. Install it from the mod store
 in the VIper launcher.

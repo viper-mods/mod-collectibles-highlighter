@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.2.9-beta.2
+
+- **New: 3D World-Space Hover Text ESP (ON by default)** — floats small, crisp, color-coded item
+  name + distance tags (e.g. `Gold Necklace (12m)`, `Adrenaline (8m)`, `Pump Shotgun (18m)`)
+  directly above nearby items in 3D space using a universal D3D12-safe Scaleform overlay
+  (`movie/esp_labels.gfx`). Works on every runtime (Darner, LARP, VODKA, and VIctory) with zero
+  `scene3d` requirement.
+- **Auto-Scan ON by default** — lightweight throttled background scan (every 1.0 s) automatically
+  discovers nearby items as you move around with zero frame hitching; toggleable in-game (`F10`) or
+  in the Launcher Settings UI.
+- **Configurable ESP range & distance display** — cycle Hover Text Range (`40 m / 60 m / 80 m /
+  120 m / 250 m`, default `80 m`) and toggle distance suffix independently of minimap scan radius.
+- **Map blips & 3D beacons remain optional toggles** — use 3D Hover Text ESP alone, Minimap Blips
+  alone, or both together.
+- **Expanded drug & jewelry classification** — improved item keyword matching for drugs/meds
+  (`Consumables & Drugs`) and jewelry/cash/loot (`Cash & Jewelry`).
+- **New: Launcher Settings UI** (`viper_collectibles_highlighter.ui.html`) to configure Auto-Scan,
+  3D Hover Text ESP, range, minimap blips, and per-category filters/colors directly in the VIper
+  Launcher.
+
 ## v0.2.9-beta.1
 
 - **Fixed: most pickups showed as Unidentified** (on every runtime, VODKA included). Most pickups

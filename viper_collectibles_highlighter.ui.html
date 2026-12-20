@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Collectibles / Item ESP Settings</title>
+<style>
+  :root {
+    --surface: rgba(255, 255, 255, 0.04);
+    --border: rgba(255, 255, 255, 0.09);
+    --border-hi: rgba(255, 255, 255, 0.18);
+    --text: #f4f6fb;
+    --text-dim: #9aa4bf;
+    --text-muted: #687391;
+    --pink: #ff3e8a;
+    --cyan: #22d3ee;
+    --green: #34d399;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: transparent;
+    color: var(--text);
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+    padding: 2px;
+  }
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 13px 14px;
+  }
+  .section-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--cyan);
+    margin-bottom: 10px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 6px 0;
+    cursor: pointer;
+  }
+  .row + .row { border-top: 1px solid rgba(255, 255, 255, 0.05); }
+  .hint { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+  input[type="checkbox"] { accent-color: var(--pink); width: 15px; height: 15px; cursor: pointer; flex-shrink: 0; }
+  select {
+    background: rgba(10, 12, 19, 0.85);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    color: var(--text);
+    padding: 5px 9px;
+    font-size: 12px;
+    outline: none;
+    cursor: pointer;
+  }
+  select:focus { border-color: var(--pink); }
+  .cat-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 0;
+  }
+  .cat-row + .cat-row { border-top: 1px solid rgba(255, 255, 255, 0.05); }
+  .cat-left { display: flex; align-items: center; gap: 9px; cursor: pointer; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+  .status { font-size: 12px; color: var(--text-muted); min-height: 18px; }
+  .status.ok { color: var(--green); }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="card">
+    <div class="section-title">3D Hover Text ESP &amp; Auto-Scan</div>
+    <label class="row">
+      <div><strong>Highlighting Enabled</strong><div class="hint">Master toggle for item scanning, 3D hover labels, blips, and beacons.</div></div>
+      <input id="enabled" type="checkbox" checked />
+    </label>
+    <label class="row">
+      <div><strong>Auto-Scan Nearby</strong><div class="hint">Automatically scans nearby items every 1.0 s as you explore (zero hitching).</div></div>
+      <input id="auto_scan" type="checkbox" checked />
+    </label>
+    <label class="row">
+      <div><strong>3D Hover Text ESP</strong><div class="hint">Floats crisp, color-coded item name + distance tags directly above nearby items in 3D space.</div></div>
+      <input id="show_esp_labels" type="checkbox" checked />
+    </label>
+    <label class="row">
+      <div><strong>Show Distance in Text</strong><div class="hint">Append distance in metres, e.g. Gold Necklace (12m).</div></div>
+      <input id="show_esp_distance" type="checkbox" checked />
+    </label>
+    <div class="row" style="cursor:default">
+      <div><strong>Hover Text Range</strong><div class="hint">Max distance for floating 3D item labels.</div></div>
+      <select id="esp_dist_idx">
+        <option value="0">40 m</option>
+        <option value="1">60 m</option>
+        <option value="2" selected>80 m</option>
+        <option value="3">120 m</option>
+        <option value="4">250 m</option>
+      </select>
+    </div>
+    <div class="row" style="cursor:default">
+      <div><strong>Scan Radius</strong><div class="hint">Overall detection radius for ESP, blips, and the F10 locator list.</div></div>
+      <select id="radius_idx">
+        <option value="0">50 m</option>
+        <option value="1" selected>100 m</option>
+        <option value="2">250 m</option>
+        <option value="3">500 m</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Optional Map Blips &amp; 3D Beacons</div>
+    <label class="row">
+      <div><strong>Minimap Blips</strong><div class="hint">Place color-coded pips on the minimap and pause map (toggle off for pure 3D Hover ESP).</div></div>
+      <input id="show_blips" type="checkbox" checked />
+    </label>
+    <label class="row">
+      <div><strong>Flashing Blips</strong><div class="hint">Pulse all highlighted minimap blips.</div></div>
+      <input id="flash_blips" type="checkbox" />
+    </label>
+    <label class="row">
+      <div><strong>3D Diamond Beacons</strong><div class="hint">Spinning 3D diamond spires above items (VIctory scene3d only).</div></div>
+      <input id="show_markers_3d" type="checkbox" checked />
+    </label>
+  </div>
+
+  <div class="card">
+    <div class="section-title">Categories &amp; Colors</div>
+    <div id="catList"></div>
+  </div>
+
+  <div class="status" id="status"></div>
+</div>
+
+<script>
+(function () {
+  const COLORS = [
+    { idx: 0, name: "Red",    hex: "#ff4d4d" },
+    { idx: 1, name: "Yellow", hex: "#ffe066" },
+    { idx: 2, name: "Green",  hex: "#5cf27e" },
+    { idx: 3, name: "Blue",   hex: "#6bb8ff" },
+    { idx: 4, name: "Pink",   hex: "#ff7ad9" },
+    { idx: 5, name: "White",  hex: "#f2f5fa" }
+  ];
+
+  const CATEGORIES = [
+    { key: "weapons",      label: "Weapons & Ammo",      defOn: true,  defCol: 0 },
+    { key: "collectibles", label: "Collectibles",        defOn: true,  defCol: 1 },
+    { key: "consumables",  label: "Consumables & Drugs", defOn: true,  defCol: 2 },
+    { key: "reading",      label: "Magazines & Books",   defOn: true,  defCol: 3 },
+    { key: "valuables",    label: "Cash & Jewelry",      defOn: true,  defCol: 4 },
+    { key: "junk",         label: "Junk & Props",        defOn: false, defCol: 5 },
+    { key: "unidentified", label: "Unidentified",        defOn: true,  defCol: 5 }
+  ];
+
+  const catList = document.getElementById("catList");
+  const statusEl = document.getElementById("status");
+  let currentCfg = { keys: {}, mod: {} };
+  let saveTimer = null;
+
+  function buildCategories() {
+    catList.innerHTML = "";
+    for (const c of CATEGORIES) {
+      const row = document.createElement("div");
+      row.className = "cat-row";
+      const left = document.createElement("label");
+      left.className = "cat-left";
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.id = "cat_" + c.key + "_on";
+      cb.checked = c.defOn;
+      cb.addEventListener("change", scheduleSave);
+
+      const dot = document.createElement("span");
+      dot.className = "dot";
+      dot.id = "dot_" + c.key;
+      dot.style.background = COLORS[c.defCol].hex;
+
+      const name = document.createElement("span");
+      name.textContent = c.label;
+
+      left.appendChild(cb);
+      left.appendChild(dot);
+      left.appendChild(name);
+
+      const sel = document.createElement("select");
+      sel.id = "cat_" + c.key + "_color";
+      for (const col of COLORS) {
+        const opt = document.createElement("option");
+        opt.value = String(col.idx);
+        opt.textContent = col.name;
+        if (col.idx === c.defCol) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.addEventListener("change", () => {
+        const idx = Number(sel.value) || 0;
+        dot.style.background = (COLORS[idx] || COLORS[5]).hex;
+        scheduleSave();
+      });
+
+      row.appendChild(left);
+      row.appendChild(sel);
+      catList.appendChild(row);
+    }
+  }
+
+  function applyConfig(parsed) {
+    currentCfg = parsed && typeof parsed === "object" ? parsed : {};
+    if (!currentCfg.mod || typeof currentCfg.mod !== "object") currentCfg.mod = {};
+    const m = currentCfg.mod;
+
+    const setBool = (id, def) => {
+      const el = document.getElementById(id);
+      if (el) el.checked = typeof m[id] === "boolean" ? m[id] : def;
+    };
+    const setSel = (id, def) => {
+      const el = document.getElementById(id);
+      if (el) el.value = String(m[id] !== undefined ? m[id] : def);
+    };
+
+    setBool("enabled", true);
+    setBool("auto_scan", true);
+    setBool("show_esp_labels", true);
+    setBool("show_esp_distance", true);
+    setSel("esp_dist_idx", 2);
+    setSel("radius_idx", 1);
+    setBool("show_blips", true);
+    setBool("flash_blips", false);
+    setBool("show_markers_3d", true);
+
+    for (const c of CATEGORIES) {
+      const onKey = "cat_" + c.key + "_on";
+      const colKey = "cat_" + c.key + "_color";
+      setBool(onKey, c.defOn);
+      const colIdx = typeof m[colKey] === "number" ? m[colKey] : c.defCol;
+      setSel(colKey, colIdx);
+      const dot = document.getElementById("dot_" + c.key);
+      if (dot) dot.style.background = (COLORS[colIdx] || COLORS[5]).hex;
+    }
+  }
+
+  function collectMod() {
+    const m = Object.assign({}, currentCfg.mod || {});
+    for (const id of ["enabled", "auto_scan", "show_esp_labels", "show_esp_distance", "show_blips", "flash_blips", "show_markers_3d"]) {
+      m[id] = !!document.getElementById(id).checked;
+    }
+    m.esp_dist_idx = Number(document.getElementById("esp_dist_idx").value) || 0;
+    m.radius_idx = Number(document.getElementById("radius_idx").value) || 0;
+    for (const c of CATEGORIES) {
+      m["cat_" + c.key + "_on"] = !!document.getElementById("cat_" + c.key + "_on").checked;
+      m["cat_" + c.key + "_color"] = Number(document.getElementById("cat_" + c.key + "_color").value) || 0;
+    }
+    return m;
+  }
+
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(async () => {
+      if (!window.viperMod) return;
+      currentCfg.mod = collectMod();
+      try {
+        await window.viperMod.saveParsed(currentCfg);
+        statusEl.textContent = "Saved settings.";
+        statusEl.className = "status ok";
+      } catch (e) {
+        statusEl.textContent = "Failed to save: " + e;
+        statusEl.className = "status";
+      }
+    }, 150);
+  }
+
+  buildCategories();
+  for (const id of ["enabled", "auto_scan", "show_esp_labels", "show_esp_distance", "esp_dist_idx", "radius_idx", "show_blips", "flash_blips", "show_markers_3d"]) {
+    document.getElementById(id).addEventListener("change", scheduleSave);
+  }
+
+  async function init() {
+    if (!window.viperMod) return;
+    try {
+      applyConfig(await window.viperMod.getParsed());
+    } catch (_) {}
+    if (window.viperMod.onConfig) {
+      window.viperMod.onConfig(async () => {
+        try { applyConfig(await window.viperMod.getParsed()); } catch (_) {}
+      });
+    }
+  }
+  init();
+})();
+</script>
+</body>
+</html>

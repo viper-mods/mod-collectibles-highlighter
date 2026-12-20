@@ -2,6 +2,7 @@
 id = "collectibles-highlighter"
 dll = "viper_collectibles_highlighter.dll"
 name = "Collectibles Highlighter"
-description = "Highlights nearby pickups with minimap blips and spinning 3D beacons, now sorted by the game's own item data into categories: Weapons & Ammo (red), Collectibles (yellow), Consumables (green), Magazines & Books (blue), Cash & Valuables (pink), Junk & Props (off by default) and Unidentified (white markers; plain map pips, the game has no white pip). Weapons always count as Weapons & Ammo, never as the magazine or ammo they come with. Each category has its own toggle and color (F10 > Categories & Colors), saved between sessions. Scan radius 50-500 m, nearest-item list, waypoints and teleport."
+description = "Auto-scanning 3D Hover Text ESP + Collectibles Highlighter! Automatically scans nearby items every second and floats crisp, color-coded item name + distance labels directly above them in 3D world space (works on every runtime: Darner, LARP, VODKA, VIctory). Classifies Weapons & Ammo (red), Collectibles (yellow), Consumables & Drugs (green), Magazines & Books (blue), Cash & Jewelry (pink), Junk & Props (off by default), and Unidentified (white). Includes optional minimap blips, 3D diamond beacons, configurable ESP range (40-250 m), scan radius (50-500 m), per-category toggles/colors, launcher settings UI, waypoints, and teleport."
+ui = "viper_collectibles_highlighter.ui.html"
 license = "GPL-3.0-or-later"
 abi = 2

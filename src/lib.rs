@@ -1,20 +1,21 @@
-//! Collectibles Highlighter (`collectibles-highlighter` v0.2.6): scans nearby pickups,
-//! collectibles, and loot objects within a configurable radius and highlights them with
-//! 3D world beacon markers, minimap blips, and an in-game locator menu.
+//! Collectibles Highlighter / Item ESP (`collectibles-highlighter` v0.2.9-beta.2):
+//! automatically scans nearby pickups, collectibles, drugs, jewelry, weapons, and loot within a
+//! configurable radius and highlights them with universal 3D world-space hover text ESP, optional
+//! minimap blips, 3D world beacon markers, and an in-game locator menu.
 //!
 //! Since 0.2.0 every pickup is classified from the game's own item data: the item definition the
 //! pickup's component refers to (found by matching the component's fields against the game's item
 //! registry) gives the item's type, whether it is a weapon, and its display name. Categories:
-//! Weapons & Ammo (red), Collectibles (yellow), Consumables (green), Magazines & Books (blue),
-//! Cash & Valuables (pink), Junk & Props (white, off by default) and Unidentified (white). Each
-//! has its own toggle and colour (blips and 3D markers), saved between sessions. The map has no
-//! white pip: White items get the game's plain pip colour on the map.
+//! Weapons & Ammo (red), Collectibles (yellow), Consumables & Drugs (green), Magazines & Books
+//! (blue), Cash & Jewelry (pink), Junk & Props (white, off by default) and Unidentified (white).
+//! Each has its own toggle and colour (ESP labels, blips, and 3D markers), saved between sessions.
 //!
 //! Default key (rebindable in VIper's Key Bindings tab or `mods/viper_collectibles_highlighter.toml`):
-//! - **F10**: Open the Collectibles Highlighter menu
+//! - **F10**: Open the Collectibles Highlighter / Item ESP menu
 //!
 //! Optional unbound quick actions (bindable in Key Bindings):
 //! - `toggle_highlight`: Toggle highlighting ON/OFF
+//! - `toggle_esp_labels`: Toggle 3D Hover Text ESP ON/OFF
 //! - `cycle_radius`: Cycle scan radius (50m / 100m / 250m / 500m)
 //! - `waypoint_nearest`: Set map waypoint to the nearest detected pickup/collectible
 
@@ -29,13 +30,17 @@ use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt::Write as _;
 
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
+use viper::scaleform::{Movie, MovieArg};
 use viper::scene3d::{self, Instance, SceneCamera, MAX_INSTANCES};
 use viper::{Blip, BlipType, Flow, Game, Item, ItemInfo, Key, Mod, Result, TaskId, Vec3};
 use viper_rt::engine;
+use viper_rt::ui;
 use viper_rt::layout::game as g_layout;
 use viper_rt::link::game_addr;
+use viper_rt::math;
 use viper_rt::sys;
 
 #[cfg(not(test))]
@@ -43,19 +48,26 @@ viper::register!(register);
 
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Embedded universal Scaleform 3D Hover Text ESP movie (`movie/build.sh`).
+const ESP_LABELS_GFX: &[u8] = include_bytes!("../movie/esp_labels.gfx");
+
 const PAGE_MAIN: u32 = 0;
 const PAGE_ITEM: u32 = 1;
 const PAGE_CATS: u32 = 2;
 
 const ROW_TOGGLE: usize = 0;
-const ROW_RADIUS: usize = 1;
-const ROW_BLIPS: usize = 2;
-const ROW_MARKERS_3D: usize = 3;
-const ROW_FLASH: usize = 4;
-const ROW_RESCAN: usize = 5;
-const ROW_WAYPOINT_NEAREST: usize = 6;
-const ROW_CATEGORIES: usize = 7;
-const ROW_ITEMS_START: usize = 8;
+const ROW_AUTO_SCAN: usize = 1;
+const ROW_ESP_LABELS: usize = 2;
+const ROW_ESP_DIST: usize = 3;
+const ROW_ESP_SHOW_DIST: usize = 4;
+const ROW_RADIUS: usize = 5;
+const ROW_BLIPS: usize = 6;
+const ROW_MARKERS_3D: usize = 7;
+const ROW_FLASH: usize = 8;
+const ROW_RESCAN: usize = 9;
+const ROW_WAYPOINT_NEAREST: usize = 10;
+const ROW_CATEGORIES: usize = 11;
+const ROW_ITEMS_START: usize = 12;
 
 const ITEM_ROW_TELEPORT: usize = 0;
 const ITEM_ROW_WAYPOINT: usize = 1;
@@ -66,10 +78,18 @@ const ITEM_ROW_LOG: usize = 3;
 const RADIUS_PRESETS: [f32; 4] = [50.0, 100.0, 250.0, 500.0];
 const DEFAULT_RADIUS_IDX: usize = 1; // 100 m
 
+/// Configurable 3D Hover Text ESP max display distance presets (metres).
+const ESP_DIST_PRESETS: [f32; 5] = [40.0, 60.0, 80.0, 120.0, 250.0];
+const DEFAULT_ESP_DIST_IDX: usize = 2; // 80 m
+
 /// Cap active minimap blips so we never exhaust GTA VI's blip pool.
 const MAX_BLIPS: usize = 32;
-/// Cap listed items in the in-game menu.
+/// Cap listed items in the in-game menu and 3D Hover Text ESP slots (matches `movie/Main.hx`).
 const MAX_LISTED_ITEMS: usize = 40;
+/// Maximum display characters for an item name before appending distance (keeps hover tags compact).
+const MAX_ESP_NAME_CHARS: usize = 26;
+/// Vertical hover offset (metres) above an item's origin for its 3D hover text tag.
+const ESP_HOVER_Z_OFFSET: f32 = 0.55;
 
 /// High `scene3d` slots (out of `0..64`), one marker mesh per colour, to minimize collision
 /// with other 3D mods: `MARKER_MESH_SLOT_BASE + colour index`.
@@ -141,9 +161,9 @@ impl Category {
         match self {
             Category::Weapons => "Weapons & Ammo",
             Category::Collectibles => "Collectibles",
-            Category::Consumables => "Consumables",
+            Category::Consumables => "Consumables & Drugs",
             Category::Reading => "Magazines & Books",
-            Category::Valuables => "Cash & Valuables",
+            Category::Valuables => "Cash & Jewelry",
             Category::Junk => "Junk & Props",
             Category::Unidentified => "Unidentified",
         }
@@ -239,7 +259,12 @@ fn classify_item(
     if has(&["magazine", "book", "comic", "newspaper", "journal", "zine", "novel", "manual", "pamphlet", "flyer", "letter", "note"]) {
         return Category::Reading;
     }
-    if has(&["cash", "money", "dollar", "wallet", "jewel", "gold", "diamond", "necklace", "watch", "ring", "bracelet", "valuable", "gem", "silver", "bond"]) {
+    if has(&[
+        "cash", "money", "dollar", "wallet", "jewel", "gold", "diamond", "necklace", "watch",
+        "ring", "bracelet", "valuable", "gem", "silver", "bond", "earring", "pendant", "chain",
+        "rolex", "pearl", "emerald", "ruby", "sapphire", "platinum", "bullion", "briefcase",
+        "loot", "stash", "credit card", "atm",
+    ]) {
         return Category::Valuables;
     }
     if has(&["collect", "card", "figure", "figurine", "token", "relic", "artifact", "artefact", "trophy", "souvenir", "postcard", "idol", "statue", "badge", "coin", "antique", "rare", "photo", "record", "vinyl"]) {
@@ -247,7 +272,15 @@ fn classify_item(
     }
     if consumable_kind.is_some_and(|k| k == kind)
         || kind == ITEM_KIND_CARRIED_CONSUMABLE
-        || has(&["beer", "soda", "drink", "coffee", "food", "burger", "water", "snack", "armor", "armour", "health", "medkit", "med kit", "bandage", "pill", "energy", "juice", "candy", "chips", "sandwich", "taco", "pizza", "donut", "liquor", "whiskey", "rum", "wine", "cola", "bottle", "can of", " bar"])
+        || has(&[
+            "beer", "soda", "drink", "coffee", "food", "burger", "water", "snack", "armor",
+            "armour", "health", "medkit", "med kit", "bandage", "pill", "energy", "juice",
+            "candy", "chips", "sandwich", "taco", "pizza", "donut", "liquor", "whiskey", "rum",
+            "wine", "cola", "bottle", "can of", " bar", "weed", "coke", "cocaine", "meth",
+            "marijuana", "cannabis", "joint", "blunt", "shroom", "mushroom", "heroin", "crack",
+            "ecstasy", "molly", "lsd", "narcotic", "drug", "opium", "ketamine", "oxy", "xanax",
+            "stim", "syringe", "bong", "zombix", "adrenaline", "painkiller",
+        ])
     {
         return Category::Consumables;
     }
@@ -280,10 +313,10 @@ struct Classified {
     name: String,
 }
 
-/// Repeating tick interval (ms) for 3D marker animation and periodic pickup rescanning.
-const TICK_INTERVAL_MS: u64 = 50;
-/// Minimum interval (ms) between world pickup scans and blip synchronization.
-const SCAN_INTERVAL_MS: u64 = 400;
+/// Repeating tick interval (ms) for 60 FPS 3D hover text projection and 3D marker animation.
+const TICK_INTERVAL_MS: u64 = 16;
+/// Lightweight throttled interval (ms) between automatic world pickup scans and blip sync.
+const AUTO_SCAN_INTERVAL_MS: u64 = 1000;
 /// Minimum interval (ms) between live menu distance refreshes.
 const MENU_REFRESH_MS: u64 = 350;
 
@@ -312,6 +345,10 @@ struct TrackedBlip {
 
 struct State {
     enabled: bool,
+    auto_scan: bool,
+    show_esp_labels: bool,
+    show_esp_distance: bool,
+    esp_dist_idx: usize,
     radius_idx: usize,
     show_blips: bool,
     show_markers_3d: bool,
@@ -347,6 +384,12 @@ struct State {
     /// Active map blips placed by this mod.
     blips: BTreeMap<EntityKey, TrackedBlip>,
 
+    /// Universal Scaleform 3D Hover Text ESP overlay (`movie/esp_labels.gfx`).
+    overlay_movie: Option<Movie>,
+    overlay_load_failed: bool,
+    overlay_visible: bool,
+    frame_buf: String,
+
     /// Which colour's procedural 3D marker GLB is registered in `scene3d`.
     mesh_registered: [bool; COLOR_COUNT],
     /// Whether we currently own live `scene3d` instances that need clearing when turned off.
@@ -369,6 +412,10 @@ impl State {
     fn new() -> Self {
         Self {
             enabled: true,
+            auto_scan: true,
+            show_esp_labels: true,
+            show_esp_distance: true,
+            esp_dist_idx: DEFAULT_ESP_DIST_IDX,
             radius_idx: DEFAULT_RADIUS_IDX,
             show_blips: true,
             show_markers_3d: true,
@@ -389,6 +436,10 @@ impl State {
             focused_key: None,
             detected: Vec::new(),
             blips: BTreeMap::new(),
+            overlay_movie: None,
+            overlay_load_failed: false,
+            overlay_visible: false,
+            frame_buf: String::with_capacity(2048),
             mesh_registered: [false; COLOR_COUNT],
             markers_active: false,
             last_scan_ms: 0,
@@ -403,10 +454,29 @@ impl State {
         RADIUS_PRESETS[self.radius_idx.min(RADIUS_PRESETS.len() - 1)]
     }
 
+    fn esp_max_dist(&self) -> f32 {
+        ESP_DIST_PRESETS[self.esp_dist_idx.min(ESP_DIST_PRESETS.len() - 1)]
+    }
+
     fn load_settings(&mut self, g: &Game<'_>) {
+        // 1) Legacy store keys (preserves settings from <= 0.2.9-beta.1).
         let store = g.store();
         if let Some(v) = store.get_bool("collectibles_highlighter.enabled") {
             self.enabled = v;
+        }
+        if let Some(v) = store.get_bool("collectibles_highlighter.auto_scan") {
+            self.auto_scan = v;
+        }
+        if let Some(v) = store.get_bool("collectibles_highlighter.show_esp_labels") {
+            self.show_esp_labels = v;
+        }
+        if let Some(v) = store.get_bool("collectibles_highlighter.show_esp_distance") {
+            self.show_esp_distance = v;
+        }
+        if let Some(v) = store.get_i64("collectibles_highlighter.esp_dist_idx") {
+            if v >= 0 && (v as usize) < ESP_DIST_PRESETS.len() {
+                self.esp_dist_idx = v as usize;
+            }
         }
         if let Some(v) = store.get_i64("collectibles_highlighter.radius_idx") {
             if v >= 0 && (v as usize) < RADIUS_PRESETS.len() {
@@ -435,11 +505,62 @@ impl State {
                 }
             }
         }
+
+        // 2) Launcher UI / `[mod]` settings (`mods/viper_collectibles_highlighter.toml` + `settings.toml`).
+        let s = g.settings();
+        if let Some(v) = s.get_bool("enabled") {
+            self.enabled = v;
+        }
+        if let Some(v) = s.get_bool("auto_scan") {
+            self.auto_scan = v;
+        }
+        if let Some(v) = s.get_bool("show_esp_labels") {
+            self.show_esp_labels = v;
+        }
+        if let Some(v) = s.get_bool("show_esp_distance") {
+            self.show_esp_distance = v;
+        }
+        if let Some(v) = s.get_i64("esp_dist_idx") {
+            if v >= 0 && (v as usize) < ESP_DIST_PRESETS.len() {
+                self.esp_dist_idx = v as usize;
+            }
+        }
+        if let Some(v) = s.get_i64("radius_idx") {
+            if v >= 0 && (v as usize) < RADIUS_PRESETS.len() {
+                self.radius_idx = v as usize;
+            }
+        }
+        if let Some(v) = s.get_bool("show_blips") {
+            self.show_blips = v;
+        }
+        if let Some(v) = s.get_bool("show_markers_3d") {
+            self.show_markers_3d = v;
+        }
+        if let Some(v) = s.get_bool("flash_blips") {
+            self.flash_blips = v;
+        }
+        if let Some(v) = s.get_bool("debug") {
+            self.debug = v;
+        }
+        for c in CATEGORIES {
+            if let Some(v) = s.get_bool(&format!("cat_{}_on", c.key())) {
+                self.cat_on[c.idx()] = v;
+            }
+            if let Some(v) = s.get_i64(&format!("cat_{}_color", c.key())) {
+                if v >= 0 && (v as usize) < COLOR_COUNT {
+                    self.cat_color[c.idx()] = v as usize;
+                }
+            }
+        }
     }
 
     fn save_settings(&self, g: &Game<'_>) {
         let store = g.store();
         let _ = store.set("collectibles_highlighter.enabled", self.enabled);
+        let _ = store.set("collectibles_highlighter.auto_scan", self.auto_scan);
+        let _ = store.set("collectibles_highlighter.show_esp_labels", self.show_esp_labels);
+        let _ = store.set("collectibles_highlighter.show_esp_distance", self.show_esp_distance);
+        let _ = store.set("collectibles_highlighter.esp_dist_idx", self.esp_dist_idx);
         let _ = store.set("collectibles_highlighter.radius_idx", self.radius_idx);
         let _ = store.set("collectibles_highlighter.show_blips", self.show_blips);
         let _ = store.set("collectibles_highlighter.show_markers_3d", self.show_markers_3d);
@@ -448,6 +569,22 @@ impl State {
             let _ = store.set(&format!("collectibles_highlighter.cat.{}.on", c.key()), self.cat_on[c.idx()]);
             let _ = store.set(&format!("collectibles_highlighter.cat.{}.color", c.key()), self.cat_color[c.idx()]);
         }
+
+        let s = g.settings();
+        let _ = s.set("enabled", self.enabled);
+        let _ = s.set("auto_scan", self.auto_scan);
+        let _ = s.set("show_esp_labels", self.show_esp_labels);
+        let _ = s.set("show_esp_distance", self.show_esp_distance);
+        let _ = s.set("esp_dist_idx", self.esp_dist_idx);
+        let _ = s.set("radius_idx", self.radius_idx);
+        let _ = s.set("show_blips", self.show_blips);
+        let _ = s.set("show_markers_3d", self.show_markers_3d);
+        let _ = s.set("flash_blips", self.flash_blips);
+        for c in CATEGORIES {
+            let _ = s.set(&format!("cat_{}_on", c.key()), self.cat_on[c.idx()]);
+            let _ = s.set(&format!("cat_{}_color", c.key()), self.cat_color[c.idx()]);
+        }
+        let _ = s.save();
     }
 
     /// The verified `PickupComp* (u32 entityId)` function, if its bytes match this build.
@@ -685,9 +822,20 @@ impl State {
         }
     }
 
+    fn hide_esp_overlay(&mut self, g: &Game<'_>) {
+        if self.overlay_visible {
+            if let Some(mv) = self.overlay_movie.as_mut() {
+                let _ = mv.call(g, "root.setVisible", &[MovieArg::Bool(false)]);
+                mv.hide(g);
+            }
+            self.overlay_visible = false;
+        }
+    }
+
     fn clear_all_highlights(&mut self, g: &Game<'_>) {
         self.clear_all_blips(g);
         self.clear_3d_markers();
+        self.hide_esp_overlay(g);
     }
 
     fn ensure_marker_mesh(&mut self, color: usize) -> bool {
@@ -897,6 +1045,118 @@ impl State {
         self.markers_active = !instances.is_empty();
     }
 
+    /// Projects nearby detected items from 3D world space onto the universal Scaleform Hover Text
+    /// ESP overlay (`movie/esp_labels.gfx`). Works on Darner, LARP, VODKA, and VIctory.
+    fn render_esp_labels(&mut self, g: &Game<'_>) {
+        if !self.enabled || !self.show_esp_labels || self.detected.is_empty() {
+            self.hide_esp_overlay(g);
+            return;
+        }
+
+        if self.overlay_movie.is_none() {
+            if self.overlay_load_failed {
+                return;
+            }
+            match g.load_movie(ESP_LABELS_GFX) {
+                Ok(mv) => {
+                    self.overlay_movie = Some(mv);
+                    self.overlay_visible = false;
+                }
+                Err(e) => {
+                    self.overlay_load_failed = true;
+                    viper::log!("collectibles-highlighter v{MOD_VERSION}: failed to load esp_labels.gfx: {e}");
+                    return;
+                }
+            }
+        }
+
+        let max_esp_dist = self.esp_max_dist().min(self.radius());
+
+        let Some(mv) = self.overlay_movie.as_mut() else {
+            return;
+        };
+        if !mv.ready(g) {
+            return;
+        }
+        if !self.overlay_visible {
+            if mv.show(g).is_err() {
+                return;
+            }
+            let _ = mv.call(g, "root.setVisible", &[MovieArg::Bool(true)]);
+            self.overlay_visible = true;
+        }
+
+        let view = g.rendered_camera();
+        let [right, fwd, up] = math::basis_of(view.rotation);
+        let fov_deg = if view.fov.is_finite() && view.fov > 1.0 && view.fov < 170.0 {
+            view.fov
+        } else {
+            50.0
+        };
+
+        // Compute tan(fov_v / 2) using viper_rt::math::forward (which returns (-sin, cos, 0)).
+        let half_fov_rad = (fov_deg * 0.5).to_radians();
+        let f_vec = math::forward(half_fov_rad);
+        let tan_half_v = if f_vec.y.abs() > 1e-4 {
+            (-f_vec.x / f_vec.y).abs()
+        } else {
+            0.4663 // tan(25 deg) fallback
+        };
+
+        // SAFETY: called inside the game hook.
+        let (ui_w, ui_h) = unsafe { ui::ui_size() }.unwrap_or((1920.0, 1080.0));
+        let (ui_w, ui_h) = if ui_w.is_finite() && ui_h.is_finite() && ui_w >= 320.0 && ui_h >= 240.0
+        {
+            (ui_w, ui_h)
+        } else {
+            (1920.0, 1080.0)
+        };
+        let aspect = ui_w / ui_h;
+        let tan_half_h = tan_half_v * aspect;
+        let ui_scale = (ui_h / 1080.0).clamp(0.5, 3.0);
+
+        self.frame_buf.clear();
+        let mut count = 0usize;
+
+        for item in &self.detected {
+            if count >= MAX_LISTED_ITEMS {
+                break;
+            }
+            if item.distance > max_esp_dist {
+                continue;
+            }
+            let world_pos = Vec3::new(item.pos.x, item.pos.y, item.pos.z + ESP_HOVER_Z_OFFSET);
+            let Some((sx, sy, depth)) = project_world_to_screen(
+                world_pos,
+                view.position,
+                right,
+                fwd,
+                up,
+                tan_half_h,
+                tan_half_v,
+                ui_w,
+                ui_h,
+            ) else {
+                continue;
+            };
+
+            let is_focused = self.focused_key == Some(item.key);
+            let base_scale = (24.0 / (depth + 16.0)).clamp(0.62, 1.18);
+            let dist_scale = if is_focused { base_scale * 1.15 } else { base_scale };
+            let sc_pct = ((dist_scale * ui_scale) * 100.0) as i32;
+            let color = self.cat_color[item.category.idx()].min(COLOR_COUNT - 1);
+            let text = format_esp_label(&item.name, item.distance, self.show_esp_distance, is_focused);
+
+            if count > 0 {
+                self.frame_buf.push('\n');
+            }
+            let _ = write!(self.frame_buf, "{color}\t{sx}\t{sy}\t{sc_pct}\t{text}");
+            count += 1;
+        }
+
+        let _ = mv.call(g, "root.setFrame", &[MovieArg::Str(&self.frame_buf)]);
+    }
+
     fn tick(&mut self, g: &Game<'_>) {
         let now = g.now_ms();
         if !self.enabled {
@@ -904,7 +1164,9 @@ impl State {
             return;
         }
 
-        if self.last_scan_ms == 0 || now.saturating_sub(self.last_scan_ms) >= SCAN_INTERVAL_MS {
+        if self.auto_scan
+            && (self.last_scan_ms == 0 || now.saturating_sub(self.last_scan_ms) >= AUTO_SCAN_INTERVAL_MS)
+        {
             self.scan_pickups(g);
             self.sync_blips(g);
             self.last_scan_ms = now;
@@ -913,6 +1175,7 @@ impl State {
             }
         }
 
+        self.render_esp_labels(g);
         self.render_3d_markers(g, now);
     }
 
@@ -948,6 +1211,7 @@ impl State {
         self.sync_blips(g);
         let now = g.now_ms();
         self.last_scan_ms = now;
+        self.render_esp_labels(g);
         self.render_3d_markers(g, now);
     }
 }
@@ -991,12 +1255,89 @@ fn category_description(c: Category) -> &'static str {
     match c {
         Category::Weapons => "Guns, melee weapons, ammo and explosives lying in the world",
         Category::Collectibles => "Collectible items (cards, figurines, relics, souvenirs...)",
-        Category::Consumables => "Food, drinks, armour and health items",
+        Category::Consumables => "Food, drinks, armour, meds and drugs (Adrenaline, Zombix, etc.)",
         Category::Reading => "Magazines, books, comics and notes",
-        Category::Valuables => "Cash, jewellery and other valuables",
+        Category::Valuables => "Cash, jewelry, watches, gems and other high-value loot",
         Category::Junk => "Everyday props the game lets you pick up (balls, tools, bottles...). Off by default",
         Category::Unidentified => "Pickups the game names no item for (logged to the mod's log with model and position)",
     }
+}
+
+/// Projects a 3D world point onto 2D Scaleform UI coordinates `(sx, sy, depth_m)`.
+/// Returns `None` if the point is behind the camera or outside the padded screen frustum.
+#[allow(clippy::too_many_arguments)]
+fn project_world_to_screen(
+    world_pos: Vec3,
+    cam_pos: Vec3,
+    right: Vec3,
+    fwd: Vec3,
+    up: Vec3,
+    tan_half_h: f32,
+    tan_half_v: f32,
+    ui_w: f32,
+    ui_h: f32,
+) -> Option<(i32, i32, f32)> {
+    let d = world_pos - cam_pos;
+    let depth = d.dot(fwd);
+    if !depth.is_finite() || depth <= 0.35 {
+        return None;
+    }
+    let ndc_x = d.dot(right) / (depth * tan_half_h);
+    let ndc_y = d.dot(up) / (depth * tan_half_v);
+    if !ndc_x.is_finite()
+        || !ndc_y.is_finite()
+        || ndc_x < -1.04
+        || ndc_x > 1.04
+        || ndc_y < -1.04
+        || ndc_y > 1.04
+    {
+        return None;
+    }
+    let sx = ((0.5 + 0.5 * ndc_x) * ui_w) as i32;
+    let sy = ((0.5 - 0.5 * ndc_y) * ui_h) as i32;
+    Some((sx, sy, depth))
+}
+
+/// Formats a compact, wire-safe 3D hover text label (e.g. `Gold Necklace (12m)`).
+fn format_esp_label(name: &str, dist_m: f32, show_dist: bool, focused: bool) -> String {
+    let mut clean = String::with_capacity(name.len().min(MAX_ESP_NAME_CHARS) + 12);
+    if focused {
+        clean.push_str("* ");
+    }
+    let mut chars_kept = 0usize;
+    let mut truncated = false;
+    for ch in name.chars() {
+        // Strip control characters and wire delimiters (`\t`, `\n`, `\r`) and non-ASCII glyphs
+        // outside the embedded DejaVu Sans Bold ASCII range (`0x20..=0x7E`).
+        let mapped = match ch {
+            '\t' | '\n' | '\r' => ' ',
+            ' '..='~' => ch,
+            _ => continue,
+        };
+        if chars_kept >= MAX_ESP_NAME_CHARS {
+            truncated = true;
+            break;
+        }
+        clean.push(mapped);
+        chars_kept += 1;
+    }
+    let trimmed = clean.trim_end();
+    let mut out = String::from(trimmed);
+    if truncated {
+        out.push_str("...");
+    }
+    if out.is_empty() || out == "*" {
+        out.push_str("Item");
+    }
+    if show_dist {
+        let d = if dist_m.is_finite() && dist_m >= 0.0 {
+            (dist_m + 0.5) as u32
+        } else {
+            0
+        };
+        let _ = write!(out, " ({d}m)");
+    }
+    out
 }
 
 fn short_item_label(model_hash: u64) -> String {
@@ -1032,27 +1373,46 @@ impl HighlighterMenu {
         st.menu_items = st.detected.clone();
 
         let radius_m = st.radius();
+        let esp_dist_m = st.esp_max_dist();
         let count = st.menu_items.len();
         let scene3d_ok = scene3d::is_available();
 
         let mut rows = Vec::with_capacity(ROW_ITEMS_START + count.max(1));
         rows.push(
             Row::toggle("Highlighting Enabled", st.enabled)
-                .description("Master switch for pickup/collectible scanning, blips, and 3D markers"),
+                .description("Master switch for item scanning, 3D Hover Text ESP, blips, and 3D beacons"),
+        );
+        rows.push(
+            Row::toggle("Auto-Scan Nearby", st.auto_scan)
+                .detail(if st.auto_scan { "every 1.0 s" } else { "manual" })
+                .description("Automatically scan nearby items around you every second (zero hitching)"),
+        );
+        rows.push(
+            Row::toggle("3D Hover Text ESP", st.show_esp_labels)
+                .description("Float small, readable item names + distance above nearby items in 3D space (works on all runtimes)"),
+        );
+        rows.push(
+            Row::action("Hover Text Range")
+                .detail(format!("{esp_dist_m:.0} m"))
+                .description("Max distance for 3D hover text labels: 40 m -> 60 m -> 80 m -> 120 m -> 250 m"),
+        );
+        rows.push(
+            Row::toggle("Show Distance in Text", st.show_esp_distance)
+                .description("Append distance in metres to each 3D hover label, e.g. Gold Necklace (12m)"),
         );
         rows.push(
             Row::action("Scan Radius")
                 .detail(format!("{radius_m:.0} m"))
-                .description("Cycle detection radius: 50 m -> 100 m -> 250 m -> 500 m"),
+                .description("Cycle overall detection radius: 50 m -> 100 m -> 250 m -> 500 m"),
         );
         rows.push(
             Row::toggle("Minimap Blips", st.show_blips)
-                .description("Place colored blips (by category) on the minimap and pause map"),
+                .description("Optional: place colored blips (by category) on the minimap and pause map"),
         );
         rows.push(
-            Row::toggle("3D World Markers", st.show_markers_3d && scene3d_ok)
-                .detail(if scene3d_ok { "" } else { "unavailable" })
-                .description("Draw spinning 3D diamond beacons (colored by category) above nearby pickups"),
+            Row::toggle("3D Diamond Beacons", st.show_markers_3d && scene3d_ok)
+                .detail(if scene3d_ok { "" } else { "VIctory only" })
+                .description("Draw spinning 3D diamond beacons above nearby pickups (VIctory scene3d)"),
         );
         rows.push(
             Row::toggle("Flashing Blips", st.flash_blips)
@@ -1077,7 +1437,7 @@ impl HighlighterMenu {
         rows.push(
             Row::submenu("Categories & Colors")
                 .detail(format!("{on_count}/{CATEGORY_COUNT} on"))
-                .description("Turn each kind of pickup on or off and pick its blip / marker color"),
+                .description("Turn each kind of item on or off and pick its ESP / blip / marker color"),
         );
 
         if st.menu_items.is_empty() {
@@ -1210,10 +1570,83 @@ impl MenuHandler for HighlighterMenu {
                     }
                 }
                 let _ = g.notify(if on {
-                    "Collectibles Highlighter: ON"
+                    "Collectibles ESP: ON"
                 } else {
-                    "Collectibles Highlighter: OFF"
+                    "Collectibles ESP: OFF"
                 });
+                self.refresh_main(g, menu);
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_AUTO_SCAN,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.auto_scan = on;
+                    st.save_settings(g);
+                    if on && st.enabled {
+                        st.force_rescan(g);
+                    }
+                }
+                let _ = g.notify(if on {
+                    "Auto-Scan Nearby: ON (every 1.0 s)"
+                } else {
+                    "Auto-Scan Nearby: OFF (manual scan)"
+                });
+                self.refresh_main(g, menu);
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_ESP_LABELS,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.show_esp_labels = on;
+                    st.save_settings(g);
+                    if on && st.enabled {
+                        st.render_esp_labels(g);
+                    } else {
+                        st.hide_esp_overlay(g);
+                    }
+                }
+                let _ = g.notify(if on {
+                    "3D Hover Text ESP: ON"
+                } else {
+                    "3D Hover Text ESP: OFF"
+                });
+                self.refresh_main(g, menu);
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_ESP_DIST,
+            } => {
+                let new_d = {
+                    let mut st = self.state.borrow_mut();
+                    st.esp_dist_idx = (st.esp_dist_idx + 1) % ESP_DIST_PRESETS.len();
+                    st.save_settings(g);
+                    if st.enabled && st.show_esp_labels {
+                        st.render_esp_labels(g);
+                    }
+                    st.esp_max_dist()
+                };
+                let _ = g.notify(&format!("3D Hover Text range: {new_d:.0} m"));
+                self.refresh_main(g, menu);
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_ESP_SHOW_DIST,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.show_esp_distance = on;
+                    st.save_settings(g);
+                    if st.enabled && st.show_esp_labels {
+                        st.render_esp_labels(g);
+                    }
+                }
                 self.refresh_main(g, menu);
             }
             Event::Selected {
@@ -1644,6 +2077,9 @@ fn register(m: &mut Mod) {
             g.cancel(id);
         }
         st.clear_all_highlights(g);
+        if let Some(mv) = st.overlay_movie.take() {
+            mv.release(g);
+        }
         Ok(())
     });
 
@@ -1661,9 +2097,30 @@ fn register(m: &mut Mod) {
             st.enabled
         };
         let _ = g.notify(if on {
-            "Collectibles Highlighter: ON"
+            "Collectibles ESP: ON"
         } else {
-            "Collectibles Highlighter: OFF"
+            "Collectibles ESP: OFF"
+        });
+        Ok(())
+    });
+
+    let s_esp = Rc::clone(&state);
+    m.unbound_action("toggle_esp_labels", move |g| {
+        let on = {
+            let mut st = s_esp.borrow_mut();
+            st.show_esp_labels = !st.show_esp_labels;
+            st.save_settings(g);
+            if st.enabled && st.show_esp_labels {
+                st.render_esp_labels(g);
+            } else {
+                st.hide_esp_overlay(g);
+            }
+            st.show_esp_labels
+        };
+        let _ = g.notify(if on {
+            "3D Hover Text ESP: ON"
+        } else {
+            "3D Hover Text ESP: OFF"
         });
         Ok(())
     });
@@ -1781,5 +2238,63 @@ mod tests {
         assert_eq!(Category::Valuables.default_color(), COLOR_PINK);
         assert_eq!(Category::Junk.default_color(), COLOR_WHITE);
         assert_eq!(Category::Unidentified.default_color(), COLOR_WHITE);
+    }
+
+    #[test]
+    fn defaults_enable_auto_scan_and_3d_hover_esp() {
+        let st = State::new();
+        assert!(st.enabled);
+        assert!(st.auto_scan);
+        assert!(st.show_esp_labels);
+        assert!(st.show_esp_distance);
+        assert_eq!(st.esp_max_dist(), 80.0);
+        assert_eq!(st.radius(), 100.0);
+        assert!(st.show_blips);
+    }
+
+    #[test]
+    fn drugs_and_jewelry_classification() {
+        let cons = Some(0x1111_1111);
+        assert_eq!(classify_item(20, false, 0x2222, cons, "Cocaine Brick"), Category::Consumables);
+        assert_eq!(classify_item(21, false, 0x2222, cons, "Weed Bag"), Category::Consumables);
+        assert_eq!(classify_item(22, false, 0x2222, cons, "Painkillers"), Category::Consumables);
+        assert_eq!(classify_item(23, false, 0x2222, cons, "Diamond Ring"), Category::Valuables);
+        assert_eq!(classify_item(24, false, 0x2222, cons, "Gold Chain"), Category::Valuables);
+        assert_eq!(classify_item(25, false, 0x2222, cons, "ATM Cash"), Category::Valuables);
+    }
+
+    #[test]
+    fn esp_label_formatting_and_sanitization() {
+        assert_eq!(format_esp_label("Gold Necklace", 12.4, true, false), "Gold Necklace (12m)");
+        assert_eq!(format_esp_label("Gold Necklace", 12.6, true, true), "* Gold Necklace (13m)");
+        assert_eq!(format_esp_label("Adrenaline", 8.0, false, false), "Adrenaline");
+        assert_eq!(format_esp_label("Drug\tBag\nLine", 4.2, true, false), "Drug Bag Line (4m)");
+        let long = format_esp_label("Super Long Rare Collectible Figurine Edition", 19.8, true, false);
+        assert!(long.ends_with("... (20m)"), "got: {long}");
+        assert!(!long.contains('\t') && !long.contains('\n'));
+    }
+
+    #[test]
+    fn world_to_screen_projection_and_behind_clip() {
+        let cam = Vec3::new(0.0, 0.0, 1.0);
+        let right = Vec3::new(1.0, 0.0, 0.0);
+        let fwd = Vec3::new(0.0, 1.0, 0.0);
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let tan_v = 0.5;
+        let tan_h = 0.5 * (1920.0 / 1080.0);
+        // Directly ahead -> center of 1920x1080
+        let (sx, sy, depth) =
+            project_world_to_screen(Vec3::new(0.0, 10.0, 1.0), cam, right, fwd, up, tan_h, tan_v, 1920.0, 1080.0)
+                .unwrap();
+        assert_eq!((sx, sy), (960, 540));
+        assert!((depth - 10.0).abs() < 1e-4);
+        // Behind camera -> None
+        assert!(project_world_to_screen(Vec3::new(0.0, -5.0, 1.0), cam, right, fwd, up, tan_h, tan_v, 1920.0, 1080.0).is_none());
+    }
+
+    #[test]
+    fn embedded_esp_gfx_is_valid() {
+        assert!(ESP_LABELS_GFX.len() > 100);
+        assert_eq!(&ESP_LABELS_GFX[0..3], b"GFX");
     }
 }
