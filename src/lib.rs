@@ -90,6 +90,9 @@ const MAX_LISTED_ITEMS: usize = 40;
 const MAX_ESP_NAME_CHARS: usize = 26;
 /// Vertical hover offset (metres) above an item's origin for its 3D hover text tag.
 const ESP_HOVER_Z_OFFSET: f32 = 0.55;
+/// RAGE `CEntity::m_Type` (`entity::TYPE`) low 5-bit mask (`ENTITY_TYPE_POOLS_READ`: `and r8d, 0x1f`);
+/// the upper 3 bits (`0xE0`) can hold entity flags on live objects.
+const ENTITY_TYPE_MASK: u8 = 0x1F;
 /// ECS entity-id type mask and OBJECT value (`entity_type::OBJECT = 4`, shifted left 17 bits).
 const ECS_TYPE_MASK: u32 = 0x003E_0000;
 const ECS_TYPE_OBJECT: u32 = 0x0008_0000;
@@ -323,7 +326,7 @@ struct Classified {
 /// Repeating tick interval (ms) for 60 FPS 3D hover text projection and 3D marker animation.
 const TICK_INTERVAL_MS: u64 = 16;
 /// Lightweight throttled interval (ms) between automatic world pickup scans and blip sync.
-const AUTO_SCAN_INTERVAL_MS: u64 = 1000;
+const AUTO_SCAN_INTERVAL_MS: u64 = 400;
 /// Minimum interval (ms) between live menu distance refreshes.
 const MENU_REFRESH_MS: u64 = 350;
 
@@ -1308,7 +1311,7 @@ fn is_valid_pickup_entity_meta(
     model_hash: u64,
     vehicle_models: &BTreeSet<u64>,
 ) -> bool {
-    if entity_type != g_layout::entity_type::OBJECT {
+    if (entity_type & ENTITY_TYPE_MASK) != g_layout::entity_type::OBJECT {
         return false;
     }
     if (entity_id & ECS_TYPE_MASK) != ECS_TYPE_OBJECT {
@@ -1522,8 +1525,8 @@ impl HighlighterMenu {
         );
         rows.push(
             Row::toggle("Auto-Scan Nearby", st.auto_scan)
-                .detail(if st.auto_scan { "every 1.0 s" } else { "manual" })
-                .description("Automatically scan nearby items around you every second (zero hitching)"),
+                .detail(if st.auto_scan { "every 0.4 s" } else { "manual" })
+                .description("Automatically scan nearby items around you every 0.4 s (responsive even while driving)"),
         );
         rows.push(
             Row::toggle("3D Hover Text ESP", st.show_esp_labels)
@@ -1728,7 +1731,7 @@ impl MenuHandler for HighlighterMenu {
                     }
                 }
                 let _ = g.notify(if on {
-                    "Auto-Scan Nearby: ON (every 1.0 s)"
+                    "Auto-Scan Nearby: ON (every 0.4 s)"
                 } else {
                     "Auto-Scan Nearby: OFF (manual scan)"
                 });
@@ -2444,7 +2447,7 @@ mod tests {
         let obj_id = ECS_TYPE_OBJECT | 42;
         let veh_id = (g_layout::entity_type::VEHICLE as u32) << 17 | 42;
 
-        // Genuine object pickup passes.
+        // Genuine object pickup passes (including when upper RAGE flag bits 0xE0 are set on entity::TYPE).
         assert!(is_valid_pickup_entity_meta(
             g_layout::entity_type::OBJECT,
             obj_id,
@@ -2452,28 +2455,26 @@ mod tests {
             0x1234_5678_9ABC_DEF0,
             &veh_models,
         ));
-        // Non-object entity types (VEHICLE, PED, BUILDING) are strictly rejected.
-        assert!(!is_valid_pickup_entity_meta(
+        for flagged in [0x24u8, 0x44, 0x84, 0xE4] {
+            assert!(
+                is_valid_pickup_entity_meta(flagged, obj_id, Some(1), 0x1234_5678_9ABC_DEF0, &veh_models),
+                "flagged OBJECT entity_type {flagged:#04x} must pass"
+            );
+        }
+        // Non-object entity types (VEHICLE, PED, BUILDING — with or without upper flag bits) are strictly rejected.
+        for bad_type in [
             g_layout::entity_type::VEHICLE,
-            obj_id,
-            Some(1),
-            0x1234_5678_9ABC_DEF0,
-            &veh_models,
-        ));
-        assert!(!is_valid_pickup_entity_meta(
+            0x80 | g_layout::entity_type::VEHICLE,
             g_layout::entity_type::PED,
-            obj_id,
-            Some(1),
-            0x1234_5678_9ABC_DEF0,
-            &veh_models,
-        ));
-        assert!(!is_valid_pickup_entity_meta(
+            0x40 | g_layout::entity_type::PED,
             g_layout::entity_type::BUILDING,
-            obj_id,
-            Some(1),
-            0x1234_5678_9ABC_DEF0,
-            &veh_models,
-        ));
+            0x20 | g_layout::entity_type::BUILDING,
+        ] {
+            assert!(
+                !is_valid_pickup_entity_meta(bad_type, obj_id, Some(1), 0x1234_5678_9ABC_DEF0, &veh_models),
+                "non-OBJECT entity_type {bad_type:#04x} must be rejected"
+            );
+        }
         // Non-OBJECT ECS entity id is rejected.
         assert!(!is_valid_pickup_entity_meta(
             g_layout::entity_type::OBJECT,

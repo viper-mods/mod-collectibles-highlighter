@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.9-beta.4
+
+- **Fixed: real pickups not showing in v0.2.9-beta.3.** In RAGE (`ENTITY_TYPE_POOLS_READ`),
+  `entity::TYPE` (`+0x30`) is a 5-bit type (`& 0x1F`) with 3 upper flag bits (`0xE0`). Comparing
+  the unmasked byte against `4` rejected genuine pickup objects whenever any upper flag bit was
+  set. Masked to `entity_type & 0x1F` so all genuine pickups pass while vehicles, peds, buildings,
+  vehicle archetypes, and vehicle-mounted unidentified props remain strictly excluded.
+- **Faster auto-scan while driving**: tightened `AUTO_SCAN_INTERVAL_MS` from `1000 ms` to `400 ms`
+  so roadside pickups appear smoothly even at highway speeds.
+
 ## v0.2.9-beta.3
 
 - **Fixed: vehicles showing up as Unidentified pickups.** Added strict RAGE entity/archetype
