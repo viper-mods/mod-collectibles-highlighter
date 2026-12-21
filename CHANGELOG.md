@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.9-beta.3
+
+- **Fixed: vehicles showing up as Unidentified pickups.** Added strict RAGE entity/archetype
+  filtering (`entity::TYPE == OBJECT`, ECS type `OBJECT`, excluding `TYPE_VEHICLE` / `TYPE_PED`
+  archetypes and any model hash in the game's vehicle catalog) plus a live-vehicle footprint filter
+  for `Unidentified` (`item_hash == 0`) objects so vehicle-mounted/trunk/cargo pickup components
+  never appear as floating `"Pickup XXXXXXXX"` labels or blips on cars, while real identified items
+  lying next to vehicles continue to show normally.
+
 ## v0.2.9-beta.2
 
 - **New: 3D World-Space Hover Text ESP (ON by default)** — floats small, crisp, color-coded item

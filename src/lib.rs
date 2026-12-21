@@ -24,7 +24,7 @@
 
 extern crate alloc;
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -90,6 +90,13 @@ const MAX_LISTED_ITEMS: usize = 40;
 const MAX_ESP_NAME_CHARS: usize = 26;
 /// Vertical hover offset (metres) above an item's origin for its 3D hover text tag.
 const ESP_HOVER_Z_OFFSET: f32 = 0.55;
+/// ECS entity-id type mask and OBJECT value (`entity_type::OBJECT = 4`, shifted left 17 bits).
+const ECS_TYPE_MASK: u32 = 0x003E_0000;
+const ECS_TYPE_OBJECT: u32 = 0x0008_0000;
+/// Footprint envelope around a live vehicle used to exclude vehicle-mounted Unidentified
+/// (`item_hash == 0`) pickup components (e.g. trunk/cargo/detachable-part props).
+const VEHICLE_FILTER_XY_M: f32 = 2.8;
+const VEHICLE_FILTER_Z_M: f32 = 2.2;
 
 /// High `scene3d` slots (out of `0..64`), one marker mesh per colour, to minimize collision
 /// with other 3D mods: `MARKER_MESH_SLOT_BASE + colour index`.
@@ -368,6 +375,8 @@ struct State {
     logged_offsets: bool,
     /// World model hash -> item hash, from the game's item records (built on first use).
     model_items: Option<BTreeMap<u64, (u32, bool)>>,
+    /// Cached set of every 64-bit vehicle model hash in the game's vehicle catalog (built once).
+    vehicle_models: Option<BTreeSet<u64>>,
     /// The object ECS tables read from `PICKUP_COMPONENT`'s operands: (count global, rows global,
     /// pools global), `None` until read, `Some(None)` when the code doesn't match.
     ecs: Option<Option<(usize, usize, usize)>>,
@@ -429,6 +438,7 @@ impl State {
             pickup_comp_checked: false,
             logged_offsets: false,
             model_items: None,
+            vehicle_models: None,
             ecs: None,
             logged_unidentified: Vec::new(),
             debug: false,
@@ -864,8 +874,16 @@ impl State {
         true
     }
 
+    /// Lazily builds the set of all 64-bit vehicle model hashes defined by the game.
+    fn vehicle_model_set(&mut self) -> &BTreeSet<u64> {
+        self.vehicle_models.get_or_insert_with(|| {
+            engine::vehicle_models().into_iter().map(|e| e.hash).collect()
+        })
+    }
+
     /// Scans nearby objects and filters to pickups/collectibles within `self.radius()`,
-    /// sorted nearest-first.
+    /// sorted nearest-first. Strictly excludes vehicles, peds, buildings, vehicle-archetype
+    /// objects, and Unidentified (`item_hash == 0`) pickup components mounted inside live vehicles.
     fn scan_pickups(&mut self, g: &Game<'_>) {
         self.detected.clear();
         let Ok(me) = g.player() else {
@@ -876,19 +894,59 @@ impl State {
         };
         let radius = self.radius();
 
+        // Snapshot live vehicle positions once per scan to reject Unidentified vehicle-mounted
+        // pickup components (trunk/cargo/vehicle props) without touching identified items.
+        let vehicle_positions: Vec<Vec3> = g
+            .nearby_vehicles(radius + VEHICLE_FILTER_XY_M)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| v.position().ok())
+            .collect();
+
+        // Ensure vehicle model hash cache is populated before iterating objects.
+        let _ = self.vehicle_model_set();
+        let empty_veh_models = BTreeSet::new();
+
         // `g.objects_near` already returns objects within `radius` sorted nearest-first.
         let mut seen: Vec<EntityKey> = Vec::new();
         for obj in g.objects_near(my_pos, radius) {
             if !obj.is_pickup().unwrap_or(false) {
                 continue;
             }
+            let obj_addr = obj.address();
+            let model_hash = obj.model().map(|m| m.hash()).unwrap_or(0);
+            let (ent_type, ent_id, model_type) = read_entity_meta(obj_addr);
+            if !is_valid_pickup_entity_meta(
+                ent_type,
+                ent_id,
+                model_type,
+                model_hash,
+                self.vehicle_models.as_ref().unwrap_or(&empty_veh_models),
+            ) {
+                if self.debug {
+                    viper::log!(
+                        "collectibles-highlighter v{MOD_VERSION}: skipped non-object/vehicle pickup entity: type={ent_type} id={ent_id:#010x} model_type={model_type:?} model={model_hash:#018x}"
+                    );
+                }
+                continue;
+            }
             let Ok(pos) = obj.position() else {
                 continue;
             };
-            let key = (obj.address(), obj.slot());
+            let key = (obj_addr, obj.slot());
             seen.push(key);
-            let model_hash = obj.model().map(|m| m.hash()).unwrap_or(0);
-            let class = self.classify(g, key, obj.address(), model_hash, pos);
+            let class = self.classify(g, key, obj_addr, model_hash, pos);
+            if should_exclude_vehicle_coincident(class.category, class.item_hash, pos, &vehicle_positions) {
+                if self.debug {
+                    viper::log!(
+                        "collectibles-highlighter v{MOD_VERSION}: skipped vehicle-coincident Unidentified pickup: model={model_hash:#018x} pos=({:.1}, {:.1}, {:.1})",
+                        pos.x,
+                        pos.y,
+                        pos.z
+                    );
+                }
+                continue;
+            }
             if !self.cat_on[class.category.idx()] {
                 continue;
             }
@@ -1214,6 +1272,86 @@ impl State {
         self.render_esp_labels(g);
         self.render_3d_markers(g, now);
     }
+}
+
+/// Reads RAGE `CEntity::m_Type` (`entity::TYPE`), ECS `entity::ID`, and the archetype's
+/// `MODEL_TYPE` low 3 bits from a live entity address (with readability checks).
+fn read_entity_meta(obj_addr: usize) -> (u8, u32, Option<u8>) {
+    // SAFETY: `obj_addr` is a live entity from `Pool::Objects`; archetype pointer is checked
+    // plausible & readable before dereferencing.
+    unsafe {
+        let ent_type = engine::entity_type(obj_addr);
+        let ent_id = engine::entity_id(obj_addr);
+        let arch = engine::rd::<usize>(obj_addr + g_layout::entity::ARCHETYPE);
+        let model_type = if engine::plausible(arch)
+            && sys::query(arch + g_layout::archetype::MODEL_TYPE)
+                .is_some_and(|r| r.readable() && arch + g_layout::archetype::MODEL_TYPE < r.base + r.size)
+        {
+            Some(
+                engine::rd::<u8>(arch + g_layout::archetype::MODEL_TYPE)
+                    & g_layout::archetype::MODEL_TYPE_MASK,
+            )
+        } else {
+            None
+        };
+        (ent_type, ent_id, model_type)
+    }
+}
+
+/// Strict RAGE entity/archetype filter: only genuine `CObject` entities (`entity_type::OBJECT` +
+/// ECS `OBJECT` id) whose archetype is NOT a vehicle or ped and whose model hash is NOT in the
+/// game's vehicle catalog may be treated as world pickups/collectibles.
+fn is_valid_pickup_entity_meta(
+    entity_type: u8,
+    entity_id: u32,
+    model_type: Option<u8>,
+    model_hash: u64,
+    vehicle_models: &BTreeSet<u64>,
+) -> bool {
+    if entity_type != g_layout::entity_type::OBJECT {
+        return false;
+    }
+    if (entity_id & ECS_TYPE_MASK) != ECS_TYPE_OBJECT {
+        return false;
+    }
+    if matches!(
+        model_type,
+        Some(g_layout::archetype::TYPE_VEHICLE) | Some(g_layout::archetype::TYPE_PED)
+    ) {
+        return false;
+    }
+    if model_hash != 0 && vehicle_models.contains(&model_hash) {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` if `pos` sits within a live vehicle's horizontal + vertical footprint.
+fn is_inside_vehicle_footprint(pos: Vec3, vehicle_positions: &[Vec3]) -> bool {
+    let max_xy_sq = VEHICLE_FILTER_XY_M * VEHICLE_FILTER_XY_M;
+    for &vp in vehicle_positions {
+        let dx = pos.x - vp.x;
+        let dy = pos.y - vp.y;
+        let dz = (pos.z - vp.z).abs();
+        if dx * dx + dy * dy <= max_xy_sq && dz <= VEHICLE_FILTER_Z_M {
+            return true;
+        }
+    }
+    false
+}
+
+/// Excludes `Unidentified` (`item_hash == 0`) pickup components mounted inside/on a live vehicle
+/// (e.g. trunk/cargo/detachable-part props), while keeping genuine identified items (`item_hash != 0`)
+/// even when dropped next to a car.
+fn should_exclude_vehicle_coincident(
+    category: Category,
+    item_hash: u32,
+    pos: Vec3,
+    vehicle_positions: &[Vec3],
+) -> bool {
+    category == Category::Unidentified
+        && item_hash == 0
+        && is_inside_vehicle_footprint(pos, vehicle_positions)
 }
 
 /// World model hash -> item hash for every item record that names a model (weapons: the model a
@@ -2296,5 +2434,109 @@ mod tests {
     fn embedded_esp_gfx_is_valid() {
         assert!(ESP_LABELS_GFX.len() > 100);
         assert_eq!(&ESP_LABELS_GFX[0..3], b"GFX");
+    }
+
+    #[test]
+    fn entity_filter_rejects_vehicles_peds_buildings_and_vehicle_models() {
+        let mut veh_models = BTreeSet::new();
+        veh_models.insert(0xDEAD_BEEF_CAFE_0001);
+
+        let obj_id = ECS_TYPE_OBJECT | 42;
+        let veh_id = (g_layout::entity_type::VEHICLE as u32) << 17 | 42;
+
+        // Genuine object pickup passes.
+        assert!(is_valid_pickup_entity_meta(
+            g_layout::entity_type::OBJECT,
+            obj_id,
+            Some(1),
+            0x1234_5678_9ABC_DEF0,
+            &veh_models,
+        ));
+        // Non-object entity types (VEHICLE, PED, BUILDING) are strictly rejected.
+        assert!(!is_valid_pickup_entity_meta(
+            g_layout::entity_type::VEHICLE,
+            obj_id,
+            Some(1),
+            0x1234_5678_9ABC_DEF0,
+            &veh_models,
+        ));
+        assert!(!is_valid_pickup_entity_meta(
+            g_layout::entity_type::PED,
+            obj_id,
+            Some(1),
+            0x1234_5678_9ABC_DEF0,
+            &veh_models,
+        ));
+        assert!(!is_valid_pickup_entity_meta(
+            g_layout::entity_type::BUILDING,
+            obj_id,
+            Some(1),
+            0x1234_5678_9ABC_DEF0,
+            &veh_models,
+        ));
+        // Non-OBJECT ECS entity id is rejected.
+        assert!(!is_valid_pickup_entity_meta(
+            g_layout::entity_type::OBJECT,
+            veh_id,
+            Some(1),
+            0x1234_5678_9ABC_DEF0,
+            &veh_models,
+        ));
+        // Vehicle / Ped archetype MODEL_TYPE is rejected even if in OBJECT_POOL.
+        assert!(!is_valid_pickup_entity_meta(
+            g_layout::entity_type::OBJECT,
+            obj_id,
+            Some(g_layout::archetype::TYPE_VEHICLE),
+            0x1234_5678_9ABC_DEF0,
+            &veh_models,
+        ));
+        assert!(!is_valid_pickup_entity_meta(
+            g_layout::entity_type::OBJECT,
+            obj_id,
+            Some(g_layout::archetype::TYPE_PED),
+            0x1234_5678_9ABC_DEF0,
+            &veh_models,
+        ));
+        // Any model hash present in the game's vehicle catalog is rejected.
+        assert!(!is_valid_pickup_entity_meta(
+            g_layout::entity_type::OBJECT,
+            obj_id,
+            Some(1),
+            0xDEAD_BEEF_CAFE_0001,
+            &veh_models,
+        ));
+    }
+
+    #[test]
+    fn vehicle_footprint_excludes_only_unidentified_vehicle_mounted_pickups() {
+        let cars = [Vec3::new(100.0, 200.0, 10.0)];
+
+        // Unidentified pickup sitting inside a live vehicle -> excluded.
+        assert!(should_exclude_vehicle_coincident(
+            Category::Unidentified,
+            0,
+            Vec3::new(101.2, 200.8, 10.6),
+            &cars,
+        ));
+        // Unidentified pickup well away from any vehicle -> kept.
+        assert!(!should_exclude_vehicle_coincident(
+            Category::Unidentified,
+            0,
+            Vec3::new(110.0, 200.0, 10.0),
+            &cars,
+        ));
+        // Identified weapon/valuable/drug dropped right next to a car -> kept!
+        assert!(!should_exclude_vehicle_coincident(
+            Category::Weapons,
+            0x1B06_D571,
+            Vec3::new(101.2, 200.8, 10.2),
+            &cars,
+        ));
+        assert!(!should_exclude_vehicle_coincident(
+            Category::Valuables,
+            0x7C40_7083,
+            Vec3::new(100.5, 200.5, 10.0),
+            &cars,
+        ));
     }
 }
