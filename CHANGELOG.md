@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.2.9-beta.6
+
+- **Fixed: severe periodic frame-time stuttering / 100 ms sawtooth spikes.**
+  - **Per-model & per-archetype memoization**: caches `model_hash -> Option<Classified>` (including
+    negative/`Junk`/nameless results) and `arch_ptr -> Option<u8>` so `g.item_info()`,
+    `TEXT_GET_STRING`, and `sys::query` (`VirtualQuery`) run at most once per unique model/archetype
+    per session instead of on hundreds of decorative props every scan.
+  - **O(log N) loot prop lookup**: compile-time sorted `KNOWN_LOOT_PROPS` with binary search
+    instead of a 78-entry linear scan per object.
+  - **Menu refresh fix**: stopped `HighlighterMenu::tick` from calling `force_rescan(g)` every
+    350 ms while open; menu rows now refresh at most once per second and only when `scan_gen`
+    advances.
+  - **Zero-alloc 3D Hover Text ESP + dirty-check**: formats labels directly into `frame_buf` and
+    skips Scaleform `root.setFrame` completely when the projected frame is unchanged.
+  - **Adaptive auto-scan cadence**: `500 ms` while moving fast / driving (`> 5 m/s`), `1500 ms`
+    while stationary or walking.
+
 ## v0.2.9-beta.5
 
 - **Fixed: drug packages, cash props, robbery safes, and non-pickup collectible props not showing.**

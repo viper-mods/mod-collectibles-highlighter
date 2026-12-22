@@ -327,10 +327,14 @@ struct Classified {
 
 /// Repeating tick interval (ms) for 60 FPS 3D hover text projection and 3D marker animation.
 const TICK_INTERVAL_MS: u64 = 16;
-/// Lightweight throttled interval (ms) between automatic world pickup scans and blip sync.
-const AUTO_SCAN_INTERVAL_MS: u64 = 400;
-/// Minimum interval (ms) between live menu distance refreshes.
-const MENU_REFRESH_MS: u64 = 350;
+/// Adaptive auto-scan interval (ms) when moving fast / driving (> 5 m/s).
+const AUTO_SCAN_FAST_MS: u64 = 500;
+/// Adaptive auto-scan interval (ms) when stationary or walking.
+const AUTO_SCAN_IDLE_MS: u64 = 1500;
+/// Speed threshold (m/s) that switches auto-scan from idle (1.5 s) to fast driving (0.5 s).
+const FAST_MOVE_SPEED_MPS: f32 = 5.0;
+/// Minimum interval (ms) between live menu list refreshes when `scan_gen` advances.
+const MENU_REFRESH_MS: u64 = 1000;
 
 /// Unique key for a live pickup object in the world: `(entity_address, pool_slot_and_gen)`.
 type EntityKey = (usize, u32);
@@ -380,6 +384,13 @@ struct State {
     logged_offsets: bool,
     /// World model hash -> item hash, from the game's item records (built on first use).
     model_items: Option<BTreeMap<u64, (u32, bool)>>,
+    /// Per-model memoization for non-pickup `ITEMDEF_REGISTRY` world objects (caches both positive
+    /// classifications and negative `None` results for Junk/nameless props so `g.item_info()` and
+    /// `TEXT_GET_STRING` run at most once per unique model hash per session).
+    model_item_class: BTreeMap<u64, Option<Classified>>,
+    /// Per-archetype-pointer memoization for `archetype::MODEL_TYPE` so `sys::query`
+    /// (`VirtualQuery`) runs at most once per unique archetype pointer per session.
+    arch_model_type: BTreeMap<usize, Option<u8>>,
     /// Cached set of every 64-bit vehicle model hash in the game's vehicle catalog (built once).
     vehicle_models: Option<BTreeSet<u64>>,
     /// The object ECS tables read from `PICKUP_COMPONENT`'s operands: (count global, rows global,
@@ -403,14 +414,21 @@ struct State {
     overlay_load_failed: bool,
     overlay_visible: bool,
     frame_buf: String,
+    /// Last frame string sent to `root.setFrame` (dirty-check avoids redundant AS3 calls).
+    last_frame_buf: String,
 
     /// Which colour's procedural 3D marker GLB is registered in `scene3d`.
     mesh_registered: [bool; COLOR_COUNT],
     /// Whether we currently own live `scene3d` instances that need clearing when turned off.
     markers_active: bool,
 
-    /// Last scan timestamp (ms).
+    /// Last scan timestamp (ms) and player position (for adaptive scan cadence).
     last_scan_ms: u64,
+    last_scan_pos: Option<Vec3>,
+    /// Incremented after every completed `scan_pickups` (drives menu refresh without rescanning).
+    scan_gen: u64,
+    /// `scan_gen` last rendered into `PAGE_MAIN`.
+    menu_scan_gen: u64,
     /// Last menu live-refresh timestamp (ms).
     last_menu_refresh_ms: u64,
     /// Repeating background task ID.
@@ -443,6 +461,8 @@ impl State {
             pickup_comp_checked: false,
             logged_offsets: false,
             model_items: None,
+            model_item_class: BTreeMap::new(),
+            arch_model_type: BTreeMap::new(),
             vehicle_models: None,
             ecs: None,
             logged_unidentified: Vec::new(),
@@ -455,9 +475,13 @@ impl State {
             overlay_load_failed: false,
             overlay_visible: false,
             frame_buf: String::with_capacity(2048),
+            last_frame_buf: String::with_capacity(2048),
             mesh_registered: [false; COLOR_COUNT],
             markers_active: false,
             last_scan_ms: 0,
+            last_scan_pos: None,
+            scan_gen: 0,
+            menu_scan_gen: 0,
             last_menu_refresh_ms: 0,
             tick_task: None,
             menu_items: Vec::new(),
@@ -844,6 +868,7 @@ impl State {
                 mv.hide(g);
             }
             self.overlay_visible = false;
+            self.last_frame_buf.clear();
         }
     }
 
@@ -933,7 +958,7 @@ impl State {
                 continue;
             }
 
-            let (ent_type, ent_id, model_type) = read_entity_meta(obj_addr);
+            let (ent_type, ent_id, model_type) = read_entity_meta_cached(obj_addr, &mut self.arch_model_type);
             if !is_valid_pickup_entity_meta(
                 ent_type,
                 ent_id,
@@ -969,33 +994,37 @@ impl State {
             } else if is_pickup {
                 self.classify(g, key, obj_addr, model_hash, pos)
             } else if let Some(ih) = model_item_hash {
-                // Non-pickup world object whose model appears in `ITEMDEF_REGISTRY`: only surface
-                // named non-Junk items (Collectibles, Valuables, Consumables, Reading, Weapons) so
-                // everyday decorative props never clutter the ESP.
-                let Some(info) = g.item_info(Item::from_hash(ih)) else {
-                    continue;
-                };
-                let raw_name = info.name.unwrap_or_default();
-                if raw_name.is_empty() {
-                    continue;
-                }
+                // Non-pickup world object whose model appears in `ITEMDEF_REGISTRY`: memoized per
+                // `model_hash` (including negative `None` for Junk/nameless props) so `g.item_info`
+                // and `TEXT_GET_STRING` run at most once per unique model per session.
                 if self.consumable_kind.is_none() {
                     self.consumable_kind = g.item_info(Item::BODY_ARMOR).map(|i| i.kind);
                 }
-                let category = classify_item(
-                    info.item.hash(),
-                    info.is_weapon,
-                    info.kind,
-                    self.consumable_kind,
-                    &raw_name,
-                );
-                if matches!(category, Category::Junk | Category::Unidentified) {
+                let cons_kind = self.consumable_kind;
+                let cached = memoize_model_item_class(&mut self.model_item_class, model_hash, || {
+                    let info = g.item_info(Item::from_hash(ih))?;
+                    let raw_name = info.name.unwrap_or_default();
+                    if raw_name.is_empty() {
+                        return None;
+                    }
+                    let category = classify_item(
+                        info.item.hash(),
+                        info.is_weapon,
+                        info.kind,
+                        cons_kind,
+                        &raw_name,
+                    );
+                    if matches!(category, Category::Junk | Category::Unidentified) {
+                        return None;
+                    }
+                    Some(Classified {
+                        category,
+                        item_hash: info.item.hash(),
+                        name: raw_name,
+                    })
+                });
+                let Some(c) = cached else {
                     continue;
-                }
-                let c = Classified {
-                    category,
-                    item_hash: info.item.hash(),
-                    name: raw_name,
                 };
                 self.classified.insert(key, c.clone());
                 c
@@ -1046,6 +1075,8 @@ impl State {
                 self.focused_key = None;
             }
         }
+        self.last_scan_pos = Some(my_pos);
+        self.scan_gen = self.scan_gen.wrapping_add(1);
     }
 
     /// Synchronizes map blips with `self.detected`.
@@ -1271,16 +1302,24 @@ impl State {
             let dist_scale = if is_focused { base_scale * 1.15 } else { base_scale };
             let sc_pct = ((dist_scale * ui_scale) * 100.0) as i32;
             let color = self.cat_color[item.category.idx()].min(COLOR_COUNT - 1);
-            let text = format_esp_label(&item.name, item.distance, self.show_esp_distance, is_focused);
 
             if count > 0 {
                 self.frame_buf.push('\n');
             }
-            let _ = write!(self.frame_buf, "{color}\t{sx}\t{sy}\t{sc_pct}\t{text}");
+            let _ = write!(self.frame_buf, "{color}\t{sx}\t{sy}\t{sc_pct}\t");
+            write_esp_label(
+                &mut self.frame_buf,
+                &item.name,
+                item.distance,
+                self.show_esp_distance,
+                is_focused,
+            );
             count += 1;
         }
 
-        let _ = mv.call(g, "root.setFrame", &[MovieArg::Str(&self.frame_buf)]);
+        if esp_frame_changed(&self.frame_buf, &mut self.last_frame_buf) {
+            let _ = mv.call(g, "root.setFrame", &[MovieArg::Str(&self.frame_buf)]);
+        }
     }
 
     fn tick(&mut self, g: &Game<'_>) {
@@ -1290,14 +1329,22 @@ impl State {
             return;
         }
 
-        if self.auto_scan
-            && (self.last_scan_ms == 0 || now.saturating_sub(self.last_scan_ms) >= AUTO_SCAN_INTERVAL_MS)
-        {
-            self.scan_pickups(g);
-            self.sync_blips(g);
-            self.last_scan_ms = now;
-            if self.debug {
-                self.log_shown();
+        if self.auto_scan {
+            let elapsed = now.saturating_sub(self.last_scan_ms);
+            let interval = if self.last_scan_ms == 0 {
+                0
+            } else if let Ok(pos) = g.player().and_then(|p| p.position()) {
+                adaptive_scan_interval_ms(self.last_scan_pos, pos, elapsed)
+            } else {
+                AUTO_SCAN_IDLE_MS
+            };
+            if self.last_scan_ms == 0 || elapsed >= interval {
+                self.scan_pickups(g);
+                self.sync_blips(g);
+                self.last_scan_ms = now;
+                if self.debug {
+                    self.log_shown();
+                }
             }
         }
 
@@ -1343,27 +1390,85 @@ impl State {
 }
 
 /// Reads RAGE `CEntity::m_Type` (`entity::TYPE`), ECS `entity::ID`, and the archetype's
-/// `MODEL_TYPE` low 3 bits from a live entity address (with readability checks).
-fn read_entity_meta(obj_addr: usize) -> (u8, u32, Option<u8>) {
-    // SAFETY: `obj_addr` is a live entity from `Pool::Objects`; archetype pointer is checked
-    // plausible & readable before dereferencing.
+/// `MODEL_TYPE` low 3 bits from a live entity address, memoizing `arch -> Option<u8>` so
+/// `sys::query` (`VirtualQuery`) runs at most once per unique archetype pointer per session.
+fn read_entity_meta_cached(
+    obj_addr: usize,
+    arch_cache: &mut BTreeMap<usize, Option<u8>>,
+) -> (u8, u32, Option<u8>) {
+    // SAFETY: `obj_addr` is a live entity from `Pool::Objects`; each unique archetype pointer is
+    // checked plausible & readable once via `sys::query` and cached for the session.
     unsafe {
         let ent_type = engine::entity_type(obj_addr);
         let ent_id = engine::entity_id(obj_addr);
         let arch = engine::rd::<usize>(obj_addr + g_layout::entity::ARCHETYPE);
-        let model_type = if engine::plausible(arch)
-            && sys::query(arch + g_layout::archetype::MODEL_TYPE)
-                .is_some_and(|r| r.readable() && arch + g_layout::archetype::MODEL_TYPE < r.base + r.size)
-        {
-            Some(
-                engine::rd::<u8>(arch + g_layout::archetype::MODEL_TYPE)
-                    & g_layout::archetype::MODEL_TYPE_MASK,
-            )
+        let model_type = if let Some(&cached) = arch_cache.get(&arch) {
+            cached
         } else {
-            None
+            let mt = if engine::plausible(arch)
+                && sys::query(arch + g_layout::archetype::MODEL_TYPE)
+                    .is_some_and(|r| r.readable() && arch + g_layout::archetype::MODEL_TYPE < r.base + r.size)
+            {
+                Some(
+                    engine::rd::<u8>(arch + g_layout::archetype::MODEL_TYPE)
+                        & g_layout::archetype::MODEL_TYPE_MASK,
+                )
+            } else {
+                None
+            };
+            arch_cache.insert(arch, mt);
+            mt
         };
         (ent_type, ent_id, model_type)
     }
+}
+
+/// Per-model memoization helper for non-pickup `ITEMDEF_REGISTRY` world objects: caches both
+/// positive (`Some`) and negative (`None`, e.g. Junk / nameless) classifications so `compute` runs
+/// at most once per unique `model_hash` per session.
+fn memoize_model_item_class<F>(
+    cache: &mut BTreeMap<u64, Option<Classified>>,
+    model_hash: u64,
+    compute: F,
+) -> Option<Classified>
+where
+    F: FnOnce() -> Option<Classified>,
+{
+    if let Some(entry) = cache.get(&model_hash) {
+        return entry.clone();
+    }
+    let val = compute();
+    cache.insert(model_hash, val.clone());
+    val
+}
+
+/// Adaptive auto-scan cadence: `500 ms` while moving fast / driving (`> 5 m/s`), `1500 ms` while
+/// stationary or walking.
+fn adaptive_scan_interval_ms(prev_pos: Option<Vec3>, cur_pos: Vec3, elapsed_ms: u64) -> u64 {
+    let Some(prev) = prev_pos else {
+        return AUTO_SCAN_FAST_MS;
+    };
+    if elapsed_ms == 0 {
+        return AUTO_SCAN_IDLE_MS;
+    }
+    let dist = prev.distance(cur_pos);
+    let speed_mps = dist / (elapsed_ms as f32 * 0.001);
+    if speed_mps > FAST_MOVE_SPEED_MPS {
+        AUTO_SCAN_FAST_MS
+    } else {
+        AUTO_SCAN_IDLE_MS
+    }
+}
+
+/// Dirty-check for `render_esp_labels`: returns `true` and updates `last` only when `cur != last`,
+/// avoiding redundant Scaleform AS3 `root.setFrame` calls when the frame is unchanged.
+fn esp_frame_changed(cur: &str, last: &mut String) -> bool {
+    if cur == last.as_str() {
+        return false;
+    }
+    last.clear();
+    last.push_str(cur);
+    true
 }
 
 /// Strict RAGE entity/archetype filter: only genuine `CObject` entities (`entity_type::OBJECT` +
@@ -1504,11 +1609,12 @@ fn project_world_to_screen(
     Some((sx, sy, depth))
 }
 
-/// Formats a compact, wire-safe 3D hover text label (e.g. `Gold Necklace (12m)`).
-fn format_esp_label(name: &str, dist_m: f32, show_dist: bool, focused: bool) -> String {
-    let mut clean = String::with_capacity(name.len().min(MAX_ESP_NAME_CHARS) + 12);
+/// Writes a compact, wire-safe 3D hover text label (e.g. `Gold Necklace (12m)`) directly into
+/// `out` with zero intermediate `String` heap allocations.
+fn write_esp_label(out: &mut String, name: &str, dist_m: f32, show_dist: bool, focused: bool) {
+    let start_len = out.len();
     if focused {
-        clean.push_str("* ");
+        out.push_str("* ");
     }
     let mut chars_kept = 0usize;
     let mut truncated = false;
@@ -1524,15 +1630,18 @@ fn format_esp_label(name: &str, dist_m: f32, show_dist: bool, focused: bool) -> 
             truncated = true;
             break;
         }
-        clean.push(mapped);
+        out.push(mapped);
         chars_kept += 1;
     }
-    let trimmed = clean.trim_end();
-    let mut out = String::from(trimmed);
+    // Trim trailing ASCII spaces written from `name`.
+    while out.len() > start_len && out.as_bytes()[out.len() - 1] == b' ' {
+        out.pop();
+    }
     if truncated {
         out.push_str("...");
     }
-    if out.is_empty() || out == "*" {
+    let written = &out[start_len..];
+    if written.is_empty() || written == "*" {
         out.push_str("Item");
     }
     if show_dist {
@@ -1543,6 +1652,13 @@ fn format_esp_label(name: &str, dist_m: f32, show_dist: bool, focused: bool) -> 
         };
         let _ = write!(out, " ({d}m)");
     }
+}
+
+/// Formats a compact, wire-safe 3D hover text label (e.g. `Gold Necklace (12m)`).
+#[cfg(test)]
+fn format_esp_label(name: &str, dist_m: f32, show_dist: bool, focused: bool) -> String {
+    let mut out = String::with_capacity(name.len().min(MAX_ESP_NAME_CHARS) + 12);
+    write_esp_label(&mut out, name, dist_m, show_dist, focused);
     out
 }
 
@@ -1574,8 +1690,11 @@ struct HighlighterMenu {
 impl HighlighterMenu {
     fn build_main(&self, g: &Game<'_>) -> Page {
         let mut st = self.state.borrow_mut();
-        st.force_rescan(g);
+        if st.enabled && st.last_scan_ms == 0 {
+            st.force_rescan(g);
+        }
         st.last_menu_refresh_ms = g.now_ms();
+        st.menu_scan_gen = st.scan_gen;
         st.menu_items = st.detected.clone();
 
         let radius_m = st.radius();
@@ -1590,8 +1709,8 @@ impl HighlighterMenu {
         );
         rows.push(
             Row::toggle("Auto-Scan Nearby", st.auto_scan)
-                .detail(if st.auto_scan { "every 0.4 s" } else { "manual" })
-                .description("Automatically scan nearby items around you every 0.4 s (responsive even while driving)"),
+                .detail(if st.auto_scan { "0.5s / 1.5s" } else { "manual" })
+                .description("Automatically scan nearby items (0.5 s while driving, 1.5 s while walking/idle)"),
         );
         rows.push(
             Row::toggle("3D Hover Text ESP", st.show_esp_labels)
@@ -1743,9 +1862,11 @@ impl MenuHandler for HighlighterMenu {
     }
 
     fn tick(&mut self, g: &Game<'_>, menu: &mut Menu) {
+        let now = g.now_ms();
         let should_refresh = {
             let st = self.state.borrow();
-            g.now_ms().saturating_sub(st.last_menu_refresh_ms) >= MENU_REFRESH_MS
+            st.scan_gen != st.menu_scan_gen
+                && now.saturating_sub(st.last_menu_refresh_ms) >= MENU_REFRESH_MS
         };
         if !should_refresh {
             return;
@@ -1754,7 +1875,9 @@ impl MenuHandler for HighlighterMenu {
         if on_main {
             self.refresh_main(g, menu);
         } else {
-            self.state.borrow_mut().last_menu_refresh_ms = g.now_ms();
+            let mut st = self.state.borrow_mut();
+            st.last_menu_refresh_ms = now;
+            st.menu_scan_gen = st.scan_gen;
         }
     }
 
@@ -1796,7 +1919,7 @@ impl MenuHandler for HighlighterMenu {
                     }
                 }
                 let _ = g.notify(if on {
-                    "Auto-Scan Nearby: ON (every 0.4 s)"
+                    "Auto-Scan Nearby: ON (0.5s driving / 1.5s idle)"
                 } else {
                     "Auto-Scan Nearby: OFF (manual scan)"
                 });
@@ -2634,5 +2757,70 @@ mod tests {
         let safe = loot_models::lookup_loot_prop(loot_models::model_key("prop_am_rob_safe_large_keypad_01a")).unwrap();
         assert_eq!(safe.kind, loot_models::LootPropKind::Safe);
         assert_eq!(safe.label, "Robbery Safe (Large)");
+
+        // Binary-search sorting invariant: hashes must be strictly ascending.
+        for w in loot_models::KNOWN_LOOT_PROPS.windows(2) {
+            assert!(w[0].hash < w[1].hash, "KNOWN_LOOT_PROPS not strictly sorted");
+        }
+        // Every single entry must be found by O(log N) binary search.
+        for p in loot_models::KNOWN_LOOT_PROPS {
+            let hit = loot_models::lookup_loot_prop(p.hash).expect("binary search miss");
+            assert_eq!(hit.hash, p.hash);
+            assert_eq!(hit.label, p.label);
+        }
+    }
+
+    #[test]
+    fn model_item_memoization_caches_positive_and_negative_results() {
+        let mut cache: BTreeMap<u64, Option<Classified>> = BTreeMap::new();
+        let mut calls = 0u32;
+
+        // Positive classification cached after first call.
+        let pos1 = memoize_model_item_class(&mut cache, 0xAAAA_0001, || {
+            calls += 1;
+            Some(Classified {
+                category: Category::Valuables,
+                item_hash: 0x1234,
+                name: String::from("Gold Watch"),
+            })
+        });
+        let pos2 = memoize_model_item_class(&mut cache, 0xAAAA_0001, || {
+            calls += 1;
+            None
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(pos1.unwrap().name, "Gold Watch");
+        assert_eq!(pos2.unwrap().name, "Gold Watch");
+
+        // Negative (Junk / nameless) result MUST also be cached so compute never reruns.
+        let neg1 = memoize_model_item_class(&mut cache, 0xBBBB_0002, || {
+            calls += 1;
+            None
+        });
+        let neg2 = memoize_model_item_class(&mut cache, 0xBBBB_0002, || {
+            calls += 1;
+            Some(Classified {
+                category: Category::Collectibles,
+                item_hash: 1,
+                name: String::from("Should Not Run"),
+            })
+        });
+        assert_eq!(calls, 2);
+        assert!(neg1.is_none());
+        assert!(neg2.is_none());
+    }
+
+    #[test]
+    fn esp_frame_dirty_check_and_adaptive_cadence() {
+        let mut last = String::new();
+        assert!(esp_frame_changed("2\t960\t540\t100\tWeed Bag (8m)", &mut last));
+        assert!(!esp_frame_changed("2\t960\t540\t100\tWeed Bag (8m)", &mut last));
+        assert!(esp_frame_changed("2\t964\t540\t100\tWeed Bag (8m)", &mut last));
+
+        // Stationary / walking -> 1500 ms; driving (> 5 m/s) -> 500 ms.
+        let p0 = Vec3::new(0.0, 0.0, 0.0);
+        assert_eq!(adaptive_scan_interval_ms(Some(p0), Vec3::new(0.5, 0.0, 0.0), 500), AUTO_SCAN_IDLE_MS);
+        assert_eq!(adaptive_scan_interval_ms(Some(p0), Vec3::new(15.0, 0.0, 0.0), 500), AUTO_SCAN_FAST_MS);
+        assert_eq!(adaptive_scan_interval_ms(None, p0, 500), AUTO_SCAN_FAST_MS);
     }
 }

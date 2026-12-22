@@ -116,8 +116,9 @@ const fn prop(name: &str, label: &'static str, kind: LootPropKind) -> KnownLootP
     }
 }
 
-/// 78 verified GTA VI drug package, cash prop, and robbery safe world-object models.
-pub const KNOWN_LOOT_PROPS: &[KnownLootProp] = &[
+/// 78 verified GTA VI drug package, cash prop, and robbery safe world-object models (compile-time
+/// sorted by `hash` for O(log N) binary search).
+const RAW_LOOT_PROPS: [KnownLootProp; 78] = [
     // Drug packages & containers
     prop("prop_am_coke_bag_01a", "Coke Bag", LootPropKind::Drugs),
     prop("prop_am_coke_bag_01b", "Coke Bag", LootPropKind::Drugs),
@@ -201,10 +202,31 @@ pub const KNOWN_LOOT_PROPS: &[KnownLootProp] = &[
     prop("prop_am_rob_safe_small_keypad_01a", "Robbery Safe (Small)", LootPropKind::Safe),
 ];
 
-/// Looks up a 64-bit world-object model hash in the verified GTA VI loot prop catalog.
+const fn sort_props<const N: usize>(mut arr: [KnownLootProp; N]) -> [KnownLootProp; N] {
+    let mut i = 1;
+    while i < N {
+        let mut j = i;
+        while j > 0 && arr[j - 1].hash > arr[j].hash {
+            let tmp = arr[j - 1];
+            arr[j - 1] = arr[j];
+            arr[j] = tmp;
+            j -= 1;
+        }
+        i += 1;
+    }
+    arr
+}
+
+const SORTED_LOOT_PROPS: [KnownLootProp; 78] = sort_props(RAW_LOOT_PROPS);
+pub const KNOWN_LOOT_PROPS: &[KnownLootProp] = &SORTED_LOOT_PROPS;
+
+/// Looks up a 64-bit world-object model hash in the verified GTA VI loot prop catalog in O(log N).
 pub fn lookup_loot_prop(model_hash: u64) -> Option<KnownLootProp> {
     if model_hash == 0 {
         return None;
     }
-    KNOWN_LOOT_PROPS.iter().copied().find(|p| p.hash == model_hash)
+    KNOWN_LOOT_PROPS
+        .binary_search_by_key(&model_hash, |p| p.hash)
+        .ok()
+        .map(|i| KNOWN_LOOT_PROPS[i])
 }
