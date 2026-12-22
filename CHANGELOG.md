@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.2.9-beta.5
+
+- **Fixed: drug packages, cash props, robbery safes, and non-pickup collectible props not showing.**
+  Previously `scan_pickups` skipped every loaded `CObject` whose `obj.is_pickup()` was `false`. In
+  GTA VI (verified against WorkshopVI-Trainer's loot prop catalog), drug packages, cash bundles/piles/trolleys,
+  robbery safes, and placed collectible/valuable world items live in `Pool::Objects` WITHOUT a
+  `PICKUP_COMPONENT`.
+- **Direct 64-bit model-hash detection (`src/loot_models.rs`)**: added compile-time
+  `MurmurHash3_x64_128` (`model_key`) matching for all 78 verified GTA VI drug package, cash prop,
+  and robbery safe models (`Coke Bag`, `Weed Bag`, `Meth Bag`, `Molly Bag`, `Acid Bag`,
+  `Shrooms Bag`, `Cash Bundle`, `Cash Pile`, `Cash Trolley`, `Robbery Safe`, etc.) plus
+  `ITEMDEF_REGISTRY` world-model matching for non-pickup collectibles/valuables/consumables/weapons,
+  scanned in one zero-hitch pass over `Pool::Objects` every 0.4 s.
+
 ## v0.2.9-beta.4
 
 - **Fixed: real pickups not showing in v0.2.9-beta.3.** In RAGE (`ENTITY_TYPE_POOLS_READ`),

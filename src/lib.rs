@@ -24,6 +24,8 @@
 
 extern crate alloc;
 
+mod loot_models;
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::rc::Rc;
@@ -884,7 +886,8 @@ impl State {
         })
     }
 
-    /// Scans nearby objects and filters to pickups/collectibles within `self.radius()`,
+    /// Scans nearby objects and filters to pickups, verified GTA VI loot props (drug packages,
+    /// cash props, robbery safes), and named `ITEMDEF_REGISTRY` world items within `self.radius()`,
     /// sorted nearest-first. Strictly excludes vehicles, peds, buildings, vehicle-archetype
     /// objects, and Unidentified (`item_hash == 0`) pickup components mounted inside live vehicles.
     fn scan_pickups(&mut self, g: &Game<'_>) {
@@ -913,11 +916,23 @@ impl State {
         // `g.objects_near` already returns objects within `radius` sorted nearest-first.
         let mut seen: Vec<EntityKey> = Vec::new();
         for obj in g.objects_near(my_pos, radius) {
-            if !obj.is_pickup().unwrap_or(false) {
-                continue;
-            }
             let obj_addr = obj.address();
             let model_hash = obj.model().map(|m| m.hash()).unwrap_or(0);
+            let is_pickup = obj.is_pickup().unwrap_or(false);
+
+            // Fast pre-check before touching entity metadata: keep objects that are either
+            // (1) a genuine PICKUP_COMPONENT pickup, (2) a verified GTA VI loot prop (drugs,
+            // cash, robbery safe), or (3) a world object whose model matches a named game item.
+            let known_prop = loot_models::lookup_loot_prop(model_hash);
+            let model_item_hash = if !is_pickup && known_prop.is_none() {
+                self.model_item(model_hash)
+            } else {
+                None
+            };
+            if !is_pickup && known_prop.is_none() && model_item_hash.is_none() {
+                continue;
+            }
+
             let (ent_type, ent_id, model_type) = read_entity_meta(obj_addr);
             if !is_valid_pickup_entity_meta(
                 ent_type,
@@ -928,17 +943,67 @@ impl State {
             ) {
                 if self.debug {
                     viper::log!(
-                        "collectibles-highlighter v{MOD_VERSION}: skipped non-object/vehicle pickup entity: type={ent_type} id={ent_id:#010x} model_type={model_type:?} model={model_hash:#018x}"
+                        "collectibles-highlighter v{MOD_VERSION}: skipped non-object/vehicle entity: type={ent_type} id={ent_id:#010x} model_type={model_type:?} model={model_hash:#018x}"
                     );
                 }
                 continue;
             }
+
             let Ok(pos) = obj.position() else {
                 continue;
             };
             let key = (obj_addr, obj.slot());
+
+            let class = if let Some(kp) = known_prop {
+                let category = match kp.kind {
+                    loot_models::LootPropKind::Drugs => Category::Consumables,
+                    loot_models::LootPropKind::Cash | loot_models::LootPropKind::Safe => Category::Valuables,
+                };
+                let c = Classified {
+                    category,
+                    item_hash: (model_hash & 0xFFFF_FFFF) as u32,
+                    name: String::from(kp.label),
+                };
+                self.classified.insert(key, c.clone());
+                c
+            } else if is_pickup {
+                self.classify(g, key, obj_addr, model_hash, pos)
+            } else if let Some(ih) = model_item_hash {
+                // Non-pickup world object whose model appears in `ITEMDEF_REGISTRY`: only surface
+                // named non-Junk items (Collectibles, Valuables, Consumables, Reading, Weapons) so
+                // everyday decorative props never clutter the ESP.
+                let Some(info) = g.item_info(Item::from_hash(ih)) else {
+                    continue;
+                };
+                let raw_name = info.name.unwrap_or_default();
+                if raw_name.is_empty() {
+                    continue;
+                }
+                if self.consumable_kind.is_none() {
+                    self.consumable_kind = g.item_info(Item::BODY_ARMOR).map(|i| i.kind);
+                }
+                let category = classify_item(
+                    info.item.hash(),
+                    info.is_weapon,
+                    info.kind,
+                    self.consumable_kind,
+                    &raw_name,
+                );
+                if matches!(category, Category::Junk | Category::Unidentified) {
+                    continue;
+                }
+                let c = Classified {
+                    category,
+                    item_hash: info.item.hash(),
+                    name: raw_name,
+                };
+                self.classified.insert(key, c.clone());
+                c
+            } else {
+                continue;
+            };
+
             seen.push(key);
-            let class = self.classify(g, key, obj_addr, model_hash, pos);
             if should_exclude_vehicle_coincident(class.category, class.item_hash, pos, &vehicle_positions) {
                 if self.debug {
                     viper::log!(
@@ -2539,5 +2604,35 @@ mod tests {
             Vec3::new(100.5, 200.5, 10.0),
             &cars,
         ));
+    }
+
+    #[test]
+    fn murmurhash3_model_key_and_loot_catalog_integrity() {
+        // MurmurHash3_x64_128 (seed 0) of "" is 0; case-insensitive ASCII matching.
+        assert_eq!(loot_models::model_key(""), 0);
+        assert_eq!(
+            loot_models::model_key("prop_am_weed_bag_01a"),
+            loot_models::model_key("PROP_AM_WEED_BAG_01A")
+        );
+        // All 78 verified loot props must have unique, non-zero 64-bit hashes.
+        let mut seen = BTreeSet::new();
+        for p in loot_models::KNOWN_LOOT_PROPS {
+            assert_ne!(p.hash, 0, "zero hash for {}", p.label);
+            assert!(seen.insert(p.hash), "duplicate hash for {}", p.label);
+        }
+        assert_eq!(loot_models::KNOWN_LOOT_PROPS.len(), 78);
+
+        // Lookup by model hash resolves drugs, cash, and safes directly.
+        let weed = loot_models::lookup_loot_prop(loot_models::model_key("prop_am_weed_bag_01a")).unwrap();
+        assert_eq!(weed.kind, loot_models::LootPropKind::Drugs);
+        assert_eq!(weed.label, "Weed Bag");
+
+        let cash = loot_models::lookup_loot_prop(loot_models::model_key("prop_am_com_cash_trolley_01a")).unwrap();
+        assert_eq!(cash.kind, loot_models::LootPropKind::Cash);
+        assert_eq!(cash.label, "Cash Trolley");
+
+        let safe = loot_models::lookup_loot_prop(loot_models::model_key("prop_am_rob_safe_large_keypad_01a")).unwrap();
+        assert_eq!(safe.kind, loot_models::LootPropKind::Safe);
+        assert_eq!(safe.label, "Robbery Safe (Large)");
     }
 }
