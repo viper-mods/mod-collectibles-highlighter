@@ -115,6 +115,14 @@
         <option value="3">500 m</option>
       </select>
     </div>
+    <label class="row">
+      <div><strong>Auto-Load Settings on Startup</strong><div class="hint">Automatically restore all saved toggles, ranges, and category filters when entering the world.</div></div>
+      <input id="auto_load" type="checkbox" checked />
+    </label>
+    <label class="row">
+      <div><strong>Debug Logging</strong><div class="hint">Log detailed item classification and skip reasons to viper-collectibles-highlighter.log.</div></div>
+      <input id="debug" type="checkbox" />
+    </label>
   </div>
 
   <div class="card">
@@ -229,6 +237,7 @@
     };
 
     setBool("enabled", true);
+    setBool("auto_load", true);
     setBool("auto_scan", true);
     setBool("show_esp_labels", true);
     setBool("show_esp_distance", true);
@@ -237,6 +246,7 @@
     setBool("show_blips", true);
     setBool("flash_blips", false);
     setBool("show_markers_3d", true);
+    setBool("debug", false);
 
     for (const c of CATEGORIES) {
       const onKey = "cat_" + c.key + "_on";
@@ -251,7 +261,7 @@
 
   function collectMod() {
     const m = Object.assign({}, currentCfg.mod || {});
-    for (const id of ["enabled", "auto_scan", "show_esp_labels", "show_esp_distance", "show_blips", "flash_blips", "show_markers_3d"]) {
+    for (const id of ["enabled", "auto_load", "auto_scan", "show_esp_labels", "show_esp_distance", "show_blips", "flash_blips", "show_markers_3d", "debug"]) {
       m[id] = !!document.getElementById(id).checked;
     }
     m.esp_dist_idx = Number(document.getElementById("esp_dist_idx").value) || 0;
@@ -280,7 +290,7 @@
   }
 
   buildCategories();
-  for (const id of ["enabled", "auto_scan", "show_esp_labels", "show_esp_distance", "esp_dist_idx", "radius_idx", "show_blips", "flash_blips", "show_markers_3d"]) {
+  for (const id of ["enabled", "auto_load", "auto_scan", "show_esp_labels", "show_esp_distance", "esp_dist_idx", "radius_idx", "show_blips", "flash_blips", "show_markers_3d", "debug"]) {
     document.getElementById(id).addEventListener("change", scheduleSave);
   }
 

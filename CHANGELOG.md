@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.9-beta.8
+
+- **Menu Version Line**: added a clear read-only `Version` row (`v0.2.9-beta.8`, from
+  `CARGO_PKG_VERSION`) and `Debug Logging` toggle in the in-game menu so players can immediately
+  verify which build is loaded.
+- **Explicit Save Settings & Auto-Load on Startup**: added `Auto-Load on Startup` (ON by default,
+  persisted) and `Save Settings Now` rows to the in-game menu and Launcher Settings UI. Every
+  toggle, range, and category filter/color auto-saves to both `settings.toml` and `store.txt` and
+  can also be saved on demand.
+
 ## v0.2.9-beta.7
 
 - **Separated drugs & joints from Consumables into Cash & Valuables**:

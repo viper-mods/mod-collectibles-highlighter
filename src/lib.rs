@@ -69,7 +69,11 @@ const ROW_FLASH: usize = 8;
 const ROW_RESCAN: usize = 9;
 const ROW_WAYPOINT_NEAREST: usize = 10;
 const ROW_CATEGORIES: usize = 11;
-const ROW_ITEMS_START: usize = 12;
+const ROW_AUTO_LOAD: usize = 12;
+const ROW_SAVE_SETTINGS: usize = 13;
+const ROW_DEBUG: usize = 14;
+const ROW_VERSION: usize = 15;
+const ROW_ITEMS_START: usize = 16;
 
 const ITEM_ROW_TELEPORT: usize = 0;
 const ITEM_ROW_WAYPOINT: usize = 1;
@@ -404,6 +408,7 @@ struct TrackedBlip {
 
 struct State {
     enabled: bool,
+    auto_load: bool,
     auto_scan: bool,
     show_esp_labels: bool,
     show_esp_distance: bool,
@@ -487,6 +492,7 @@ impl State {
     fn new() -> Self {
         Self {
             enabled: true,
+            auto_load: true,
             auto_scan: true,
             show_esp_labels: true,
             show_esp_distance: true,
@@ -541,8 +547,21 @@ impl State {
     }
 
     fn load_settings(&mut self, g: &Game<'_>) {
-        // 1) Legacy store keys (preserves settings from <= 0.2.9-beta.1).
+        // Check Auto-Load preference first (defaults to true).
         let store = g.store();
+        let s = g.settings();
+        if let Some(v) = store.get_bool("collectibles_highlighter.auto_load") {
+            self.auto_load = v;
+        }
+        if let Some(v) = s.get_bool("auto_load") {
+            self.auto_load = v;
+        }
+        if !self.auto_load {
+            viper::log!("collectibles-highlighter v{MOD_VERSION}: auto_load=false; starting with default toggles");
+            return;
+        }
+
+        // 1) Legacy store keys (preserves settings from <= 0.2.9-beta.1).
         if let Some(v) = store.get_bool("collectibles_highlighter.enabled") {
             self.enabled = v;
         }
@@ -589,7 +608,6 @@ impl State {
         }
 
         // 2) Launcher UI / `[mod]` settings (`mods/viper_collectibles_highlighter.toml` + `settings.toml`).
-        let s = g.settings();
         if let Some(v) = s.get_bool("enabled") {
             self.enabled = v;
         }
@@ -639,6 +657,7 @@ impl State {
     fn save_settings(&self, g: &Game<'_>) {
         let store = g.store();
         let _ = store.set("collectibles_highlighter.enabled", self.enabled);
+        let _ = store.set("collectibles_highlighter.auto_load", self.auto_load);
         let _ = store.set("collectibles_highlighter.auto_scan", self.auto_scan);
         let _ = store.set("collectibles_highlighter.show_esp_labels", self.show_esp_labels);
         let _ = store.set("collectibles_highlighter.show_esp_distance", self.show_esp_distance);
@@ -647,6 +666,7 @@ impl State {
         let _ = store.set("collectibles_highlighter.show_blips", self.show_blips);
         let _ = store.set("collectibles_highlighter.show_markers_3d", self.show_markers_3d);
         let _ = store.set("collectibles_highlighter.flash_blips", self.flash_blips);
+        let _ = store.set("collectibles_highlighter.debug", self.debug);
         for c in CATEGORIES {
             let _ = store.set(&format!("collectibles_highlighter.cat.{}.on", c.key()), self.cat_on[c.idx()]);
             let _ = store.set(&format!("collectibles_highlighter.cat.{}.color", c.key()), self.cat_color[c.idx()]);
@@ -654,6 +674,7 @@ impl State {
 
         let s = g.settings();
         let _ = s.set("enabled", self.enabled);
+        let _ = s.set("auto_load", self.auto_load);
         let _ = s.set("auto_scan", self.auto_scan);
         let _ = s.set("show_esp_labels", self.show_esp_labels);
         let _ = s.set("show_esp_distance", self.show_esp_distance);
@@ -662,6 +683,7 @@ impl State {
         let _ = s.set("show_blips", self.show_blips);
         let _ = s.set("show_markers_3d", self.show_markers_3d);
         let _ = s.set("flash_blips", self.flash_blips);
+        let _ = s.set("debug", self.debug);
         for c in CATEGORIES {
             let _ = s.set(&format!("cat_{}_on", c.key()), self.cat_on[c.idx()]);
             let _ = s.set(&format!("cat_{}_color", c.key()), self.cat_color[c.idx()]);
@@ -1808,6 +1830,24 @@ impl HighlighterMenu {
                 .detail(format!("{on_count}/{CATEGORY_COUNT} on"))
                 .description("Turn each kind of item on or off and pick its ESP / blip / marker color"),
         );
+        rows.push(
+            Row::toggle("Auto-Load on Startup", st.auto_load)
+                .description("Restore saved toggles, ranges, and category filters automatically on startup"),
+        );
+        rows.push(
+            Row::action("Save Settings Now")
+                .detail("auto-saved")
+                .description("Toggles auto-save to settings.toml & store.txt; press to force-save immediately"),
+        );
+        rows.push(
+            Row::toggle("Debug Logging", st.debug)
+                .description("Write detailed item classification and filter logs to viper-collectibles-highlighter.log"),
+        );
+        rows.push(
+            Row::action("Version")
+                .detail(format!("v{MOD_VERSION}"))
+                .description("Currently loaded Collectibles Highlighter / Item ESP build version"),
+        );
 
         if st.menu_items.is_empty() {
             rows.push(
@@ -2116,6 +2156,56 @@ impl MenuHandler for HighlighterMenu {
                 row: ROW_CATEGORIES,
             } => {
                 menu.push(self.build_cats_page());
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_AUTO_LOAD,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.auto_load = on;
+                    st.save_settings(g);
+                }
+                let _ = g.notify(if on {
+                    "Auto-Load settings on startup: ON"
+                } else {
+                    "Auto-Load settings on startup: OFF"
+                });
+                self.refresh_main(g, menu);
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_SAVE_SETTINGS,
+            } => {
+                {
+                    let st = self.state.borrow();
+                    st.save_settings(g);
+                }
+                let _ = g.notify(&format!("Saved Collectibles Highlighter v{MOD_VERSION} settings"));
+            }
+            Event::Toggled {
+                page: PAGE_MAIN,
+                row: ROW_DEBUG,
+                on,
+            } => {
+                {
+                    let mut st = self.state.borrow_mut();
+                    st.debug = on;
+                    st.save_settings(g);
+                }
+                let _ = g.notify(if on {
+                    "Debug logging: ON"
+                } else {
+                    "Debug logging: OFF"
+                });
+                self.refresh_main(g, menu);
+            }
+            Event::Selected {
+                page: PAGE_MAIN,
+                row: ROW_VERSION,
+            } => {
+                let _ = g.notify(&format!("Collectibles Highlighter v{MOD_VERSION}"));
             }
             Event::Toggled {
                 page: PAGE_CATS,
@@ -2619,12 +2709,15 @@ mod tests {
     fn defaults_enable_auto_scan_and_3d_hover_esp() {
         let st = State::new();
         assert!(st.enabled);
+        assert!(st.auto_load);
         assert!(st.auto_scan);
         assert!(st.show_esp_labels);
         assert!(st.show_esp_distance);
         assert_eq!(st.esp_max_dist(), 80.0);
         assert_eq!(st.radius(), 100.0);
         assert!(st.show_blips);
+        assert!(!st.debug);
+        assert_eq!(MOD_VERSION, env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
