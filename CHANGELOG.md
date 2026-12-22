@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.2.9-beta.7
+
+- **Separated drugs & joints from Consumables into Cash & Valuables**:
+  - **Consumables** (green) now holds normal food, drinks, alcohol, snacks, armor, medkits, and
+    normal smokes (cigarettes, cigars, vapes, tobacco).
+  - **Cash & Valuables** (pink) now holds all drugs, joints/spliffs/blunts/pre-rolls, weed,
+    drug packs/bricks/bags, pills/narcotics, robbery safes, cash/bills, and jewelry/gold/watches
+    — checked before `ITEM_KIND_CARRIED_CONSUMABLE` so carried joints and drugs always classify as
+    Cash & Valuables.
+
 ## v0.2.9-beta.6
 
 - **Fixed: severe periodic frame-time stuttering / 100 ms sawtooth spikes.**

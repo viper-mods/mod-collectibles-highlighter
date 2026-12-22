@@ -173,9 +173,9 @@ impl Category {
         match self {
             Category::Weapons => "Weapons & Ammo",
             Category::Collectibles => "Collectibles",
-            Category::Consumables => "Consumables & Drugs",
+            Category::Consumables => "Consumables",
             Category::Reading => "Magazines & Books",
-            Category::Valuables => "Cash & Jewelry",
+            Category::Valuables => "Cash & Valuables",
             Category::Junk => "Junk & Props",
             Category::Unidentified => "Unidentified",
         }
@@ -248,6 +248,44 @@ const WEAPON_PART_WORDS: &[&str] = &[
     "muzzle", "compensator", "weapon",
 ];
 
+/// Whole-word ASCII match (case-insensitive on already-lowercased `haystack`), allowing a trailing
+/// `'s'` plural so `"joint"` matches `"joints"` and `"pill"` matches `"pills"`, while `"meth"`
+/// never false-matches `"something"` and `"lean"` never false-matches `"cleaner"`.
+fn has_word(haystack: &str, word: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let wb = word.as_bytes();
+    if wb.is_empty() || wb.len() > hb.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + wb.len() <= hb.len() {
+        if &hb[i..i + wb.len()] == wb {
+            let left_ok = i == 0 || !hb[i - 1].is_ascii_alphanumeric();
+            let after = i + wb.len();
+            let right_ok = after == hb.len()
+                || !hb[after].is_ascii_alphanumeric()
+                || (hb[after] == b's'
+                    && (after + 1 == hb.len() || !hb[after + 1].is_ascii_alphanumeric()));
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Drugs, joints, and narcotics — classified under Cash & Valuables (separated from normal
+/// Consumables like food, drinks, medkits, and normal smokes). Matched on word boundaries.
+const DRUG_WORDS: &[&str] = &[
+    "joint", "spliff", "blunt", "pre-roll", "preroll", "weed", "marijuana", "cannabis",
+    "hash", "hashish", "coke", "cocaine", "meth", "methamphetamine", "heroin", "crack",
+    "ecstasy", "ecstacy", "mdma", "molly", "lsd", "acid", "shroom", "mushroom", "narcotic",
+    "drug", "opium", "ketamine", "fentanyl", "oxy", "xanax", "adderall", "lean", "steroid",
+    "pharma", "pill", "zombix", "adrenaline", "stim", "syringe", "bong", "dope", "kush",
+    "skunk", "baggie", "drug pack", "product",
+];
+
 /// Classifies an item from what the game says about it: weapon flag, type hash and display name.
 /// `consumable_kind` is the type hash the game gives consumables (learned from body armour).
 fn classify_item(
@@ -265,33 +303,38 @@ fn classify_item(
     }
     let n = name.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| n.contains(w));
+    let has_w = |words: &[&str]| words.iter().any(|w| has_word(&n, w));
     if has(WEAPON_PART_WORDS) {
         return Category::Weapons;
     }
     if has(&["magazine", "book", "comic", "newspaper", "journal", "zine", "novel", "manual", "pamphlet", "flyer", "letter", "note"]) {
         return Category::Reading;
     }
-    if has(&[
-        "cash", "money", "dollar", "wallet", "jewel", "gold", "diamond", "necklace", "watch",
-        "ring", "bracelet", "valuable", "gem", "silver", "bond", "earring", "pendant", "chain",
-        "rolex", "pearl", "emerald", "ruby", "sapphire", "platinum", "bullion", "briefcase",
-        "loot", "stash", "credit card", "atm",
-    ]) {
+    // Drugs, joints, drug packs/bricks, cash, bills, safes, and jewelry all go to Cash & Valuables
+    // (checked BEFORE `ITEM_KIND_CARRIED_CONSUMABLE` so carried joints/drugs never fall into Consumables).
+    if has_w(DRUG_WORDS)
+        || has_w(&["bill", "safe", "atm", "gem", "ring", "bond"])
+        || has(&[
+            "cash", "money", "dollar", "wallet", "jewel", "gold", "diamond", "necklace",
+            "watch", "bracelet", "valuable", "silver", "earring", "pendant",
+            "chain", "rolex", "pearl", "emerald", "ruby", "sapphire", "platinum", "bullion",
+            "briefcase", "loot", "stash", "credit card",
+        ])
+    {
         return Category::Valuables;
     }
     if has(&["collect", "card", "figure", "figurine", "token", "relic", "artifact", "artefact", "trophy", "souvenir", "postcard", "idol", "statue", "badge", "coin", "antique", "rare", "photo", "record", "vinyl"]) {
         return Category::Collectibles;
     }
+    // Normal consumables: food, drinks, alcohol, snacks, armor, medkits, and normal smokes.
     if consumable_kind.is_some_and(|k| k == kind)
         || kind == ITEM_KIND_CARRIED_CONSUMABLE
         || has(&[
             "beer", "soda", "drink", "coffee", "food", "burger", "water", "snack", "armor",
-            "armour", "health", "medkit", "med kit", "bandage", "pill", "energy", "juice",
+            "armour", "health", "medkit", "med kit", "bandage", "energy", "juice",
             "candy", "chips", "sandwich", "taco", "pizza", "donut", "liquor", "whiskey", "rum",
-            "wine", "cola", "bottle", "can of", " bar", "weed", "coke", "cocaine", "meth",
-            "marijuana", "cannabis", "joint", "blunt", "shroom", "mushroom", "heroin", "crack",
-            "ecstasy", "molly", "lsd", "narcotic", "drug", "opium", "ketamine", "oxy", "xanax",
-            "stim", "syringe", "bong", "zombix", "adrenaline", "painkiller",
+            "wine", "cola", "bottle", "can of", " bar", "pasta", "shake", "cigarette", "cigar",
+            "vape", "e-cig", "tobacco", "smoke", "painkiller",
         ])
     {
         return Category::Consumables;
@@ -981,8 +1024,9 @@ impl State {
 
             let class = if let Some(kp) = known_prop {
                 let category = match kp.kind {
-                    loot_models::LootPropKind::Drugs => Category::Consumables,
-                    loot_models::LootPropKind::Cash | loot_models::LootPropKind::Safe => Category::Valuables,
+                    loot_models::LootPropKind::Drugs
+                    | loot_models::LootPropKind::Cash
+                    | loot_models::LootPropKind::Safe => Category::Valuables,
                 };
                 let c = Classified {
                     category,
@@ -1566,9 +1610,9 @@ fn category_description(c: Category) -> &'static str {
     match c {
         Category::Weapons => "Guns, melee weapons, ammo and explosives lying in the world",
         Category::Collectibles => "Collectible items (cards, figurines, relics, souvenirs...)",
-        Category::Consumables => "Food, drinks, armour, meds and drugs (Adrenaline, Zombix, etc.)",
+        Category::Consumables => "Food, drinks, alcohol, snacks, armour, medkits and normal smokes (cigarettes, cigars, vapes)",
         Category::Reading => "Magazines, books, comics and notes",
-        Category::Valuables => "Cash, jewelry, watches, gems and other high-value loot",
+        Category::Valuables => "Drugs, joints, drug packs/bricks, cash, bills, safes, jewelry and high-value loot",
         Category::Junk => "Everyday props the game lets you pick up (balls, tools, bottles...). Off by default",
         Category::Unidentified => "Pickups the game names no item for (logged to the mod's log with model and position)",
     }
@@ -2494,7 +2538,9 @@ mod tests {
         assert_eq!(classify_item(6, false, 0x1111_1111, cons, "Something"), Category::Consumables);
         assert_eq!(classify_item(7, false, 0x2222, cons, "Beer"), Category::Consumables);
         assert_eq!(classify_item(8, false, 0x2222, cons, "Basketball"), Category::Junk);
-        assert_eq!(classify_item(13, false, ITEM_KIND_CARRIED_CONSUMABLE, cons, "Zombix"), Category::Consumables);
+        // Carried food/drinks stay Consumables; carried drugs ("Zombix", "Joint") go to Cash & Valuables.
+        assert_eq!(classify_item(13, false, ITEM_KIND_CARRIED_CONSUMABLE, cons, "Lavazas 6-Pack"), Category::Consumables);
+        assert_eq!(classify_item(14, false, ITEM_KIND_CARRIED_CONSUMABLE, cons, "Zombix"), Category::Valuables);
     }
 
     #[test]
@@ -2582,14 +2628,61 @@ mod tests {
     }
 
     #[test]
-    fn drugs_and_jewelry_classification() {
+    fn consumables_vs_drugs_and_valuables_classification() {
         let cons = Some(0x1111_1111);
-        assert_eq!(classify_item(20, false, 0x2222, cons, "Cocaine Brick"), Category::Consumables);
-        assert_eq!(classify_item(21, false, 0x2222, cons, "Weed Bag"), Category::Consumables);
-        assert_eq!(classify_item(22, false, 0x2222, cons, "Painkillers"), Category::Consumables);
-        assert_eq!(classify_item(23, false, 0x2222, cons, "Diamond Ring"), Category::Valuables);
-        assert_eq!(classify_item(24, false, 0x2222, cons, "Gold Chain"), Category::Valuables);
-        assert_eq!(classify_item(25, false, 0x2222, cons, "ATM Cash"), Category::Valuables);
+
+        // Normal food, drinks, alcohol, medkits, and normal smokes -> Consumables.
+        for name in [
+            "Cheese Pasta",
+            "Meteorite Bar",
+            "La Lavazas Beer",
+            "Protein Shake",
+            "Medkit",
+            "Redwood Cigarettes",
+            "Cuban Cigar",
+            "Vape Pen",
+            "E-Cig",
+            "Tobacco Pouch",
+            "Painkillers",
+        ] {
+            assert_eq!(
+                classify_item(20, false, 0x2222, cons, name),
+                Category::Consumables,
+                "expected Consumables for '{name}'"
+            );
+        }
+
+        // Drugs, joints, drug packs/bricks, pills, cash, bills, and jewelry -> Cash & Valuables
+        // (even when the game tags them with `ITEM_KIND_CARRIED_CONSUMABLE`).
+        for name in [
+            "Joint",
+            "Pre-Roll Joint",
+            "Spliff",
+            "Blunt",
+            "Weed Bag",
+            "Marijuana",
+            "Cannabis",
+            "Hash Brick",
+            "Cocaine Brick",
+            "Meth Bag",
+            "Heroin",
+            "MDMA",
+            "Molly",
+            "LSD",
+            "Pills",
+            "Drug Pack",
+            "Marked Bills",
+            "Diamond Ring",
+            "Gold Chain",
+            "Rolex Watch",
+            "ATM Cash",
+        ] {
+            assert_eq!(
+                classify_item(21, false, ITEM_KIND_CARRIED_CONSUMABLE, cons, name),
+                Category::Valuables,
+                "expected Cash & Valuables for '{name}'"
+            );
+        }
     }
 
     #[test]

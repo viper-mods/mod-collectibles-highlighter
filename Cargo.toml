@@ -1,7 +1,7 @@
 [package]
 name = "viper-collectibles-highlighter"
 description = "Automatically scans nearby pickups, collectibles, drugs, jewelry, weapons, and loot within a configurable radius and highlights them with universal 3D world-space hover text ESP, optional minimap blips, 3D beacons, and an in-game locator menu."
-version = "0.2.9-beta.6"
+version = "0.2.9-beta.7"
 edition = "2021"
 license = "GPL-3.0-or-later"
 publish = false
